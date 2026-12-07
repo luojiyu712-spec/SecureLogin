@@ -1,0 +1,28 @@
+// Only the private backend compiles against these libraries. Forge must never
+// discover them as shared modules, even when another mod supplies its own copy.
+def accountLibs = configurations.create('secureloginAccountLibraries') { transitive = false }
+dependencies {
+    secureloginAccountLibraries 'org.xerial:sqlite-jdbc:3.54.1.0'
+    secureloginAccountLibraries 'org.bouncycastle:bcprov-jdk18on:1.87'
+}
+
+sourceSets {
+    accountBackend {
+        compileClasspath += files(tasks.named('compileJava', JavaCompile).flatMap { it.destinationDirectory }) + accountLibs
+    }
+}
+// The tests also use upstream APIs directly to inspect databases and old hashes.
+configurations.testImplementation.extendsFrom(accountLibs)
+
+def backendJar = tasks.register('accountBackendJar', Jar) {
+    from sourceSets.accountBackend.output
+    archiveFileName = 'account-backend.jar'
+    destinationDirectory = layout.buildDirectory.dir('account-backend')
+}
+
+tasks.named('processResources', ProcessResources) {
+    into('META-INF/securelogin/libraries') {
+        from backendJar
+        from(accountLibs) { rename { name -> name.replaceFirst(/-[0-9].*\.jar$/, '.jar') } }
+    }
+}

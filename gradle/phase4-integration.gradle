@@ -1,0 +1,24 @@
+sourceSets {
+    fixture {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += output + compileClasspath
+    }
+}
+
+def phase = ['quick','unblock','store','chat','reset','recovery','singleplayer','compat','phase6','phase5','phase4'].find { project.hasProperty(it + 'Integration') }
+def role = providers.gradleProperty(phase + 'Integration').get()
+if (!(role in ['holder', 'candidate'])) {
+    throw new GradleException("Use holder or candidate for ${phase}Integration")
+}
+minecraft.runs.client.with {
+    workingDirectory project.file("run/${phase}-${role}")
+    mods { secureloginfixture { source sourceSets.fixture } }
+    // Give independently simulated OS users their own data location outside the Minecraft instance.
+    def fixtureUser = project.file("run/fixture-users/" + providers.gradleProperty('fixtureProfile').getOrElse(phase + '-' + role))
+    environment 'LOCALAPPDATA', fixtureUser.absolutePath
+    environment 'XDG_DATA_HOME', fixtureUser.absolutePath
+    if (System.getProperty('os.name').startsWith('Mac')) environment 'HOME', fixtureUser.absolutePath
+    jvmArg '-Xmx1800m'
+    args '--username', providers.gradleProperty('fixtureUsername').getOrElse('GatePlayer'), '--width', '640', '--height', '480'
+}
+tasks.matching { it.name == 'runClient' }.configureEach { dependsOn tasks.named('fixtureClasses') }

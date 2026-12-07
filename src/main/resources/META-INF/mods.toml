@@ -1,0 +1,23 @@
+modLoader="javafml"
+loaderVersion="[47,48)"
+license="All Rights Reserved"
+
+[[mods]]
+modId="securelogin"
+version="${mod_version}"
+displayName="SecureLogin"
+description='''进入世界前验证服务器指纹、账号密码与设备签名。支持首次设备登记、一次性恢复码和同名在线会话保护。'''
+
+[[dependencies.securelogin]]
+modId="forge"
+mandatory=true
+versionRange="[${forge_version},48)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.securelogin]]
+modId="minecraft"
+mandatory=true
+versionRange="[${minecraft_version}]"
+ordering="NONE"
+side="BOTH"

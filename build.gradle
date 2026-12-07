@@ -1,0 +1,104 @@
+buildscript {
+    repositories { maven { url = 'https://maven.minecraftforge.net' }; mavenCentral() }
+    dependencies { classpath 'org.spongepowered:mixingradle:0.7.38' }
+}
+
+plugins {
+    id 'java'
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+group = 'com.securelogin'
+apply plugin: 'org.spongepowered.mixin'
+version = mod_version
+base.archivesName = 'securelogin'
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+apply from: 'gradle/account-deps.gradle'
+
+minecraft {
+    mappings channel: 'official', version: minecraft_version
+    runs {
+        configureEach {
+            workingDirectory project.file("run/${name}")
+            mods {
+                securelogin { source sourceSets.main }
+            }
+        }
+        client {}
+        server { args '--nogui' }
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+mixin {
+    add sourceSets.main, 'securelogin.refmap.json'
+    config 'securelogin.mixins.json'
+}
+
+jar.manifest.attributes('MixinConfigs': 'securelogin.mixins.json')
+
+tasks.named('processResources', ProcessResources) {
+    filteringCharset = 'UTF-8'
+    def metadata = [mod_version: project.version.toString(), minecraft_version: minecraft_version, forge_version: forge_version]
+    inputs.properties metadata
+    filesMatching('META-INF/mods.toml') { expand metadata }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+tasks.named('jar').configure { finalizedBy 'reobfJar' }
+
+def modArchive = tasks.named('jar', Jar).flatMap { it.archiveFile }
+tasks.register('checkModArchive') {
+    dependsOn 'reobfJar'
+    inputs.file(modArchive)
+    doLast {
+        new java.util.zip.ZipFile(modArchive.get().asFile).withCloseable { zip ->
+            def names = zip.entries().collect { it.name }
+            if (names.any { it.contains('fixture') || it.endsWith('Test.class') }) {
+                throw new GradleException('Test code found in mod archive')
+            }
+            if (!names.containsAll(['securelogin.refmap.json', 'securelogin.mixins.json', 'META-INF/mods.toml'])) {
+                throw new GradleException('Missing login gate metadata')
+            }
+            def privateJars = ['account-backend.jar', 'sqlite-jdbc.jar', 'bcprov-jdk18on.jar']
+            if (!names.containsAll(privateJars.collect { "META-INF/securelogin/libraries/${it}".toString() })) {
+                throw new GradleException('Missing private account libraries')
+            }
+            def sharedMetadata = zip.getEntry('META-INF/jarjar/metadata.json')
+            if (sharedMetadata != null) {
+                def shared = new groovy.json.JsonSlurper().parse(zip.getInputStream(sharedMetadata))
+                if (shared.jars.any { it.identifier.artifact in ['sqlite-jdbc', 'bcprov-jdk18on'] }) {
+                    throw new GradleException('Private account libraries declared as shared Forge dependencies')
+                }
+            }
+            if (names.any { it.startsWith('org/sqlite/') || it.startsWith('org/bouncycastle/') ||
+                    it.startsWith('io/nayuki/qrcodegen/') }) {
+                throw new GradleException('Third-party packages exposed to the Forge module layer')
+            }
+        }
+    }
+}
+tasks.named('check') { dependsOn 'checkModArchive' }
+
+// Integration fixtures have their own source set and never contribute to the mod jar.
+if (['quick','unblock','store','chat','reset','recovery','singleplayer','compat','phase4','phase5','phase6'].any { project.hasProperty(it + 'Integration') }) {
+    apply from: 'gradle/phase4-integration.gradle'
+}

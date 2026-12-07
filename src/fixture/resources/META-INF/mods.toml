@@ -1,0 +1,7 @@
+modLoader="javafml"
+loaderVersion="[47,48)"
+license="All Rights Reserved"
+[[mods]]
+modId="secureloginfixture"
+version="1"
+displayName="SecureLogin loopback integration fixture"

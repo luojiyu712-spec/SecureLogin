@@ -1,0 +1,10 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "com.securelogin.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "securelogin.refmap.json",
+  "mixins": ["LoginListenerMixin", "ServerTlsPipelineMixin", "CleartextLoginMixin"],
+  "client": ["ConnectScreenAccessor", "ClientTlsLoginMixin", "ClientLoginDataAccessor"],
+  "injectors": {"defaultRequire": 1}
+}
