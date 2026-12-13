@@ -213,12 +213,17 @@ public final class ClientDriver {
                 net.minecraft.client.KeyMapping.click(key.getKey());
             }
             case "device-command" -> mc.player.connection.sendCommand("securelogin devices");
+            case "admin-info" -> mc.player.connection.sendCommand("securelogin admin info " + mc.player.getGameProfile().getName());
+            case "admin-reload" -> mc.player.connection.sendCommand("securelogin admin reload");
             case "command-access" -> {
                 var root=mc.player.connection.getCommands().getRoot().getChild("securelogin");
                 if(root==null || root.getChild("status")==null || root.getChild("help")==null)
                     throw new IllegalStateException("Unexpected player command tree");
                 var admin=root.getChild("admin");
-                if (mc.player.hasPermissions(4) ? admin==null || admin.getChild("ui")==null || admin.getChildren().size()!=1 : admin!=null)
+                var expected = java.util.Set.of("ui", "info", "audit", "devices", "invite", "enroll", "recovery",
+                        "lock", "unlock", "revoke", "blockdevice", "sessions", "reload");
+                if (mc.player.hasPermissions(4) ? admin == null || admin.getChildren().size() != expected.size()
+                        || expected.stream().anyMatch(name -> admin.getChild(name) == null) : admin != null)
                     throw new IllegalStateException("Unexpected administrator command tree");
                 LogUtils.getLogger().info("SLTEST player command permissions verified");
             }
@@ -262,8 +267,10 @@ public final class ClientDriver {
             }
             case "rename-other", "revoke-other" -> {
                 var buttons=mc.screen.children().stream().filter(Button.class::isInstance).map(Button.class::cast).toList();
-                var other=buttons.stream().filter(b -> b.getMessage().getString().contains(" · ")
-                        && !b.getMessage().getString().contains(Component.translatable("securelogin.center.current").getString())).findFirst().orElseThrow();
+                var other = buttons.stream().filter(b -> b.active
+                        && b.getMessage().getSiblings().contains(Component.translatable("securelogin.center.TRUSTED"))
+                        && !b.getMessage().getSiblings().contains(Component.translatable("securelogin.center.current")))
+                        .findFirst().orElseThrow();
                 if (command.equals("rename-other")) other.onPress();
                 else buttons.stream().filter(b -> b.getY()==other.getY() && b.getMessage().equals(Component.translatable("securelogin.center.REVOKE"))).findFirst().orElseThrow().onPress();
             }
@@ -308,7 +315,7 @@ public final class ClientDriver {
         String response;
         try (var frame=net.minecraft.client.Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
             int guiW=mc.screen.width, guiH=mc.screen.height;
-            int top=Math.max(2,(guiH-216)/2)+5, left=guiW/2-64;
+            int top=(guiH-228)/2+46, left=(guiW-Math.min(344,guiW-16))/2+11;
             int w=512, h=512, stride=(w+7)/8, light=0;
             byte[] bits=new byte[stride*h];
             for (int j=0;j<h;j++) for (int i=0;i<w;i++) {
@@ -324,8 +331,9 @@ public final class ClientDriver {
                 var qr=(com.securelogin.internal.qrcodegen.QrCode)f.get(mc.screen);
                 int size=qr.size+8, scale=Math.max(1,Math.min(2,120/size)), mismatches=0;
                 for(int j=0;j<size;j++) for(int i=0;i<size;i++) {
-                    int ix=((guiW-size*scale)/2-left)*4+i*scale*4+scale*2;
-                    int iy=16+j*scale*4+scale*2;
+                    int inset=(128-size*scale)/2;
+                    int ix=inset*4+i*scale*4+scale*2;
+                    int iy=inset*4+j*scale*4+scale*2;
                     boolean white=(bits[stride*iy+ix/8]&(128>>>(ix%8)))!=0;
                     if(white==qr.getModule(i-4,j-4)) mismatches++;
                 }

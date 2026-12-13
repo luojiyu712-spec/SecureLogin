@@ -2,6 +2,7 @@ package com.securelogin.server;
 
 import com.mojang.authlib.GameProfile;
 import com.securelogin.network.DeviceChallenge;
+import com.securelogin.network.AdminPanel;
 import com.securelogin.network.ApprovalProtocol;
 import com.securelogin.network.ApprovalProtocol.Choice;
 import com.securelogin.network.LoginProtocol;
@@ -85,11 +86,23 @@ public final class LoginService {
     static String sessions(MinecraftServer server) {
         return GATE.sessions()+" | players="+String.join(", ",server.getPlayerNames());
     }
-    static java.util.concurrent.CompletionStage<Void> reload(MinecraftServer server) {
+
+    static AdminPanel.Sessions sessions(MinecraftServer server, int requestedPage) {
+        var counts = GATE.counts();
+        var names = server.getPlayerNames();
+        Arrays.sort(names, String.CASE_INSENSITIVE_ORDER);
+        int size = AdminPanel.SESSION_PAGE_SIZE;
+        int page = Math.min(requestedPage, Math.max(0,names.length - 1) / size);
+        int start = page * size;
+        var players = List.copyOf(Arrays.asList(names).subList(start, Math.min(start + size, names.length)));
+        return new AdminPanel.Sessions(counts.pending(), counts.reservedOrOnline(), names.length, page, players);
+    }
+
+    static java.util.concurrent.CompletionStage<Void> reload(MinecraftServer server, AccountService.Ticket operator) {
         var active=runtime;
         if (active==null || active.server!=server) throw new IllegalStateException("Authentication unavailable");
         var next=ApprovalConfig.load(FMLPaths.CONFIGDIR.get().resolve("securelogin"));
-        return active.accounts.reload(() -> active.config.set(next));
+        return active.accounts.reload(() -> active.config.set(next),operator);
     }
 
     static AccountService accounts(MinecraftServer server) {

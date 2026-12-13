@@ -8,9 +8,9 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.UuidArgument;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.event.RegisterCommandsEvent;
 
-/** The panel is available to in-game operators. Console subcommands retain their original source check. */
 public final class InviteCommand {
     public static void register(RegisterCommandsEvent event) {
         var auth=Commands.literal("securelogin");
@@ -28,22 +28,21 @@ public final class InviteCommand {
                             UuidArgument.getUuid(ctx,"request"),action))));
         }
         auth.then(approval);
+        // Command trees are sent before the player's login ticket becomes active.
+        // Check the live session when executing, not while building suggestions.
         var admin=Commands.literal("admin").requires(s -> console(s) || directAdmin(s));
         admin.then(Commands.literal("ui").requires(InviteCommand::directAdmin)
                 .executes(ctx -> AdminConsole.open(ctx.getSource().getPlayerOrException())));
         for (String action : new String[]{"info","audit","devices","invite","enroll","recovery","lock","unlock"}) {
-            admin.then(Commands.literal(action).requires(InviteCommand::console).then(Commands.argument("name",StringArgumentType.word()).executes(ctx -> run(ctx,action))));
+            admin.then(Commands.literal(action).then(Commands.argument("name",StringArgumentType.word())
+                    .executes(ctx -> run(ctx,action))));
         }
         for (String action : new String[]{"revoke","blockdevice"}) {
-            admin.then(Commands.literal(action).requires(InviteCommand::console).then(Commands.argument("name",StringArgumentType.word())
+            admin.then(Commands.literal(action).then(Commands.argument("name",StringArgumentType.word())
                     .then(Commands.argument("device",UuidArgument.uuid()).executes(ctx -> run(ctx,action)))));
         }
-        admin.then(Commands.literal("sessions").requires(InviteCommand::console).executes(ctx -> {
-            var source=ctx.getSource();
-            source.sendSuccess(() -> Component.literal(LoginService.sessions(source.getServer())),false);
-            return 1;
-        }));
-        admin.then(Commands.literal("reload").requires(InviteCommand::console).executes(ctx -> run(ctx,"reload")));
+        admin.then(Commands.literal("sessions").executes(ctx -> run(ctx,"sessions")));
+        admin.then(Commands.literal("reload").executes(ctx -> run(ctx,"reload")));
         event.getDispatcher().register(auth.then(admin));
     }
 
@@ -51,7 +50,7 @@ public final class InviteCommand {
         return s.hasPermission(4) && s.source==s.getServer() && s.getEntity()==null;
     }
     private static boolean directAdmin(CommandSourceStack s) {
-        return s.hasPermission(4) && s.getEntity() instanceof net.minecraft.server.level.ServerPlayer p && s.source==p && p.hasPermissions(4);
+        return s.hasPermission(4) && s.getEntity() instanceof ServerPlayer p && s.source==p && p.hasPermissions(4);
     }
 
     private static int open(CommandContext<CommandSourceStack> ctx,Action page) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
@@ -62,6 +61,16 @@ public final class InviteCommand {
     private static int run(CommandContext<CommandSourceStack> ctx,String action) {
         var source=ctx.getSource();
         var server=source.getServer();
+        var player = source.getEntity() instanceof ServerPlayer p ? p : null;
+        var operator = player == null ? null : AdminConsole.operatorTicket(player);
+        if (operator == null && !console(source)) {
+            source.sendFailure(Component.literal("SecureLogin: an active operator session is required"));
+            return 0;
+        }
+        if (action.equals("sessions")) {
+            source.sendSuccess(() -> Component.literal(LoginService.sessions(server)),false);
+            return 1;
+        }
         var accounts=LoginService.accounts(server);
         if (accounts==null) return 0;
         String name=action.equals("reload") ? "" : StringArgumentType.getString(ctx,"name");
@@ -70,14 +79,14 @@ public final class InviteCommand {
         try {
             result=switch(action) {
                 case "info","audit" -> accounts.report(name,online,action.equals("audit"));
-                case "reload" -> LoginService.reload(server).thenApply(v -> "Management and approval settings reloaded");
+                case "reload" -> LoginService.reload(server,operator).thenApply(v -> "Management and approval settings reloaded");
                 case "devices" -> accounts.devices(name,online).thenApply(rows -> rows.isEmpty() ? "No matching devices" : String.join("\n",rows));
-                case "lock","unlock" -> accounts.lock(name,online,action.equals("lock")).thenApply(ok -> ok ? "Account state updated" : "No matching state change");
-                case "revoke","blockdevice" -> accounts.restrictDevice(name,online,UuidArgument.getUuid(ctx,"device"),action.equals("blockdevice"))
+                case "lock","unlock" -> accounts.lock(name,online,action.equals("lock"),operator).thenApply(ok -> ok ? "Account state updated" : "No matching state change");
+                case "revoke","blockdevice" -> accounts.restrictDevice(name,online,UuidArgument.getUuid(ctx,"device"),action.equals("blockdevice"),operator)
                         .thenApply(ok -> ok ? "Device status updated" : "No matching device state change");
-                case "enroll" -> accounts.issueEnrollmentFile(name,online).thenApply(Object::toString);
-                case "recovery" -> accounts.issueRecovery(name,online).thenApply(Object::toString);
-                case "invite" -> accounts.issueInviteFile(name,online).thenApply(Object::toString);
+                case "enroll" -> accounts.issueEnrollmentFile(name,online,operator).thenApply(Object::toString);
+                case "recovery" -> accounts.issueRecovery(name,online,operator).thenApply(Object::toString);
+                case "invite" -> accounts.issueInviteFile(name,online,operator).thenApply(Object::toString);
                 default -> throw new IllegalArgumentException("Unknown command");
             };
         } catch(RuntimeException invalid) {
@@ -85,6 +94,7 @@ public final class InviteCommand {
             return 0;
         }
         result.whenComplete((message,error) -> server.execute(() -> {
+            if (player != null && AdminConsole.operatorTicket(player) != operator) return;
             if (error!=null) source.sendFailure(Component.literal("SecureLogin: "+action+" failed"));
             else source.sendSuccess(() -> Component.literal("SecureLogin: "+message),false);
         }));

@@ -5,16 +5,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.ConnectScreen;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
+import static com.securelogin.client.AuthPanel.*;
+
 /** Prompts for a particular TLS peer before the client may submit any credential. */
-public final class ClientPinPrompt extends Screen {
-    private final AuthPanel panel = new AuthPanel();
+public final class ClientPinPrompt extends PlayerScreen {
     private final Connection connection;
     private final ConnectScreen parent;
     private final String endpoint;
@@ -53,20 +52,14 @@ public final class ClientPinPrompt extends Screen {
         return result;
     }
 
-    private int top() {
-        return Math.max(4, (height - (previous == null ? 166 : 205)) / 2);
-    }
-
-    @Override
-    protected void init() {
-        int width = Math.min(this.width - 16, 302);
-        int x = (this.width - width) / 2;
-        int y = top() + (previous == null ? 130 : 169);
-        addRenderableWidget(Button.builder(Component.translatable(previous == null ? "securelogin.trust" : "securelogin.replace_pin"),
-                button -> finish(true)).bounds(x, y, width * 2 / 3 - 2, 20).build(AuthPanel.Control::new));
-        Button cancel = addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, button -> finish(false))
-                .bounds(x + width * 2 / 3 + 2, y, width / 3 - 2, 20).build(AuthPanel.Control::new));
-        setInitialFocus(cancel);
+    @Override protected void init() {
+        layout(title, 344, previous == null ? 185 : 228);
+        int w = inner * 2 / 3;
+        button(Component.translatable(previous == null ? "securelogin.trust" : "securelogin.replace_pin"),
+                previous == null ? Icon.SHIELD : Icon.WARNING, previous == null ? Style.NORMAL : Style.DANGER,
+                left, bottom - 20, w, () -> finish(true));
+        setInitialFocus(button(CommonComponents.GUI_CANCEL, null, Style.NORMAL,
+                left + w + 5, bottom - 20, inner - w - 5, () -> finish(false)));
     }
 
     @Override
@@ -97,37 +90,27 @@ public final class ClientPinPrompt extends Screen {
         if (!leaving) decision.complete(false);
     }
 
-    @Override
-    public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, top(), top() + (previous == null ? 151 : 190), 344);
-        int y = top();
-        AuthPanel.title(g, font, title, width / 2, y, previous == null ? AuthPanel.TEXT : AuthPanel.ERROR);
-        int textWidth = Math.min(340, width - 16);
-        g.drawCenteredString(font, font.plainSubstrByWidth(endpoint, textWidth), width / 2, y + 15, AuthPanel.TEXT);
-        int row = y + 34;
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
+        paragraph(g, Component.literal(fit(font, endpoint, inner)), top, TEXT);
+        if (my >= top && my < top + 11 && font.width(endpoint) > inner)
+            setTooltipForNextRenderPass(Component.literal(endpoint));
+
+        int row = top + 15;
         if (previous != null) {
-            drawFingerprint(g, "securelogin.pin_previous", previous, row);
-            row += 39;
+            drawFingerprint(g, "securelogin.pin_previous", previous, row, MUTED);
+            row += 44;
         }
-        drawFingerprint(g, "securelogin.pin_presented", fingerprint, row);
-        int explanationY = row + 40;
-        Component explanation = Component.translatable(previous == null ? "securelogin.pin_first_note" : "securelogin.pin_changed_note");
-        for (var line : font.split(explanation, Math.min(width - 16, 340))) {
-            g.drawCenteredString(font, line, width / 2, explanationY, AuthPanel.SECONDARY);
-            explanationY += font.lineHeight + 1;
-        }
-        super.render(g, mouseX, mouseY, delta);
-        if (mouseY >= y + 14 && mouseY <= y + 25 && font.width(endpoint) > textWidth) {
-            g.renderTooltip(font, Component.literal(endpoint), mouseX, mouseY);
-        }
+        drawFingerprint(g, "securelogin.pin_presented", fingerprint, row, previous == null ? LILAC : ROSE);
+        var note = Component.translatable(previous == null ? "securelogin.pin_first_note" : "securelogin.pin_changed_note");
+        paragraph(g, note, row + 47, previous == null ? MUTED : AMBER);
     }
 
-    private void drawFingerprint(GuiGraphics g, String label, String hex, int y) {
-        g.drawCenteredString(font, Component.translatable(label), width / 2, y, AuthPanel.SECONDARY);
-        // Two lines preserve every SHA-256 digit at the minimum game-window size.
+    private void drawFingerprint(GuiGraphics g, String label, String hex, int y, int ink) {
+        rounded(g, left, y, left + inner, y + 41, SURFACE);
+        paragraph(g, Component.translatable(label), y + 4, ink);
+        // Keep every SHA-256 digit visible, including at minimum GUI scale.
         int split = hex.length() / 2;
-        g.drawCenteredString(font, hex.substring(0, split), width / 2, y + 12, AuthPanel.TEXT);
-        g.drawCenteredString(font, hex.substring(split), width / 2, y + 23, AuthPanel.TEXT);
+        paragraph(g, Component.literal(hex.substring(0, split)), y + 16, TEXT);
+        paragraph(g, Component.literal(hex.substring(split)), y + 27, TEXT);
     }
 }

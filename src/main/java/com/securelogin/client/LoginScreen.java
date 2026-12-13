@@ -19,9 +19,10 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.network.Connection;
-import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.network.NetworkEvent;
+
+import static com.securelogin.client.AuthPanel.*;
 
 public final class LoginScreen extends DeviceScreen {
     private static final ThreadPoolExecutor KEY_WORKER = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
@@ -157,38 +158,32 @@ public final class LoginScreen extends DeviceScreen {
         };
     }
 
-    private int top() {
-        int contentHeight = 143 + 33 * (rows()-1) + (challenge.mode() == Mode.LOGIN ? 20 : 0);
-        return Math.max(9, (height-contentHeight)/2);
-    }
-
     @Override protected void init() {
-        int fieldWidth = Math.min(296, width - 20);
-        int x = (width - fieldWidth) / 2;
-        int y = top() + 64;
-        password = field("securelogin.password", registration ? "new_password" : "password", x, y, fieldWidth, password);
+        layout(title, 296, switch (rows()) { case 1 -> 192; case 2 -> 218; default -> 228; });
+        int y = top + (rows() == 3 ? 44 : rows() == 2 ? 53 : 60);
+        int step = rows() == 3 ? 32 : 37;
+        password = field("securelogin.password", registration ? "new_password" : "password", y, password);
         if (registration) {
-            confirmation = field("securelogin.confirm_password", "confirm_password", x, y + 33, fieldWidth, confirmation);
+            confirmation = field("securelogin.confirm_password", "confirm_password", y + step, confirmation);
             if (challenge.mode() == Mode.INVITE)
-                invite = field("securelogin.invite_required_label", "invite", x, y + 66, fieldWidth, invite);
+                invite = field("securelogin.invite_required_label", "invite", y + 2 * step, invite);
         } else if (challenge.mode() == Mode.MIGRATE) {
-            invite = field("securelogin.binding_token", "binding", x, y + 33, fieldWidth, invite);
+            invite = field("securelogin.binding_token", "binding", y + step, invite);
         }
-        int row = top() + 118 + 33 * (rows() - 1);
-        submit = addRenderableWidget(Button.builder(title, button -> submit()).bounds(x, row, fieldWidth / 2 - 2, 20).build(AuthPanel.Control::primary));
-        submit.active = !submitted;
-        addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, button -> onClose())
-                .bounds(x + fieldWidth / 2 + 2, row, fieldWidth / 2 - 2, 20).build(AuthPanel.Control::new));
         if (challenge.mode() == Mode.LOGIN) {
-            addRenderableWidget(Button.builder(Component.translatable("securelogin.forgot"), b -> {
+            var forgot = Component.translatable("securelogin.forgot");
+            int w = font.width(forgot) + 10;
+            addRenderableWidget(Button.builder(forgot, b -> {
                 if (!submitted && canSubmit()) show(new PasswordResetScreen(this, false));
-            }).bounds(x, row + 22, fieldWidth, 18).build(AuthPanel.Control::new));
+            }).bounds(left + inner - w, y - 14, w, 14).build(builder -> new Control(builder, null, Style.GHOST, false)));
         }
+        submit = actions(title, registration ? Icon.PERSON : Icon.UNLOCK, this::submit);
+        submit.active = !submitted;
         setInitialFocus(password);
     }
 
-    private SecretEditBox field(String label, String hint, int x, int y, int width, SecretEditBox old) {
-        var box = new SecretEditBox(font, x, y, width, Component.translatable(label), hint, key -> errorKey = key);
+    private SecretEditBox field(String label, String hint, int y, SecretEditBox old) {
+        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, key -> errorKey = key);
         if (old != null) box.takeValueFrom(old);
         box.setEditable(!submitted);
         addRenderableWidget(box.visibilityButton());
@@ -282,38 +277,22 @@ public final class LoginScreen extends DeviceScreen {
         if (invite != null) invite.tick();
     }
 
-    @Override public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, top(), submit.getY() + (challenge.mode() == Mode.LOGIN ? 40 : 20), 310);
-        int y = top();
-        AuthPanel.title(g, font, title, width / 2, y, AuthPanel.TEXT);
-        int textWidth = Math.min(296, width - 20);
-        int left = (width-textWidth)/2;
-        avatar.card(g, font, left, y+16, textWidth, 24, Component.literal(destination));
-        label(g, password);
-        if (confirmation != null) label(g, confirmation);
-        if (invite != null) label(g, invite);
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
+        int face = rows() == 3 ? 18 : 24;
+        int cardHeight = face + 10;
+        avatar.card(g, font, left, top, inner, face, Component.literal(destination), 21);
+        Icon.LOCK.draw(g, left + inner - 20, top + cardHeight / 2 - 6, MINT);
+        if (mx >= left && mx < left + inner && my >= top && my < top + cardHeight
+                && font.width(destination) > inner - face - 40) {
+            setTooltipForNextRenderPass(Component.literal(destination));
+        }
         String hint = submitted ? "securelogin.wait" : errorKey;
         if (hint == null) hint = switch (challenge.mode()) {
             case REGISTER, INVITE -> "securelogin.password_length";
             case MIGRATE -> "securelogin.device_check_pending";
             case LOGIN -> "securelogin.login_next_step";
         };
-        if (hint != null) {
-            int lineY = submit.getY() - 25;
-            for (var line : font.split(Component.translatable(hint), textWidth)) {
-                g.drawCenteredString(font, line, width / 2, lineY, errorKey == null ? AuthPanel.SECONDARY : AuthPanel.ERROR);
-                lineY += font.lineHeight;
-            }
-        }
-        super.render(g, mouseX, mouseY, delta);
-        if (mouseX >= left && mouseX < left+textWidth && mouseY >= y+16 && mouseY < y+50
-                && font.width(destination) > textWidth-43) {
-            g.renderTooltip(font, Component.literal(destination), mouseX, mouseY);
-        }
-    }
-
-    private void label(GuiGraphics g, SecretEditBox box) {
-        g.drawString(font, box.getMessage(), box.getX(), box.getY() - 10, AuthPanel.TEXT);
+        int y = submit.getY() - (rows() == 3 ? 23 : 27);
+        paragraph(g, Component.translatable(hint), y, errorKey == null ? MUTED : ROSE);
     }
 }

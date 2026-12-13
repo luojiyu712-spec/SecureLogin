@@ -547,6 +547,41 @@ public class AccountServiceTest {
         }
     }
 
+    @Test public void operatorCommandsAuditThePlayerAndRejectReleasedTickets() throws Exception {
+        try (var service = start("OPEN")) {
+            var operator = prepare(service, firstKey, "");
+            assertTrue(waitFor(service.finish(operator, "", () -> true)));
+            assertTrue(waitFor(service.eligible(operator, () -> true)));
+            String actor = "OP/" + player.uuid();
+            waitFor(service.issueInviteFile("NewPlayer", false, operator));
+            assertTrue(waitFor(service.report("NewPlayer", false, true)).contains(actor + " INVITE_ISSUED"));
+            waitFor(service.reload(() -> {}, operator));
+            assertEquals(1, count("admin_events WHERE action='CONFIG_RELOADED' AND actor='" + actor + "'"));
+
+            var target = new AccountService.Identity("OtherPlayer", UUID.randomUUID(), false);
+            assertTrue(attempt(service, target, true, SECRET, ""));
+            var device = UUID.fromString(waitFor(service.devices(target.name(), false)).get(0).split(" ")[0]);
+            waitFor(service.issueRecovery(target.name(), false, operator));
+            assertTrue(waitFor(service.lock(target.name(), false, true, operator)));
+            assertTrue(waitFor(service.lock(target.name(), false, false, operator)));
+            assertTrue(waitFor(service.restrictDevice(target.name(), false, device, true, operator)));
+            String audit = waitFor(service.report(target.name(), false, true));
+            for (String action : java.util.List.of("RECOVERY_ISSUED", "ACCOUNT_LOCKED", "ACCOUNT_UNLOCKED", "ADMIN_BLOCKED")) {
+                assertTrue(audit.contains(actor + " " + action));
+            }
+            var report = waitFor(service.audit(operator, target.name()));
+            assertEquals(target.name(), report.name());
+            assertTrue(report.entries().stream().anyMatch(entry -> entry.action().equals("ADMIN_BLOCKED")
+                    && entry.actor().equals(actor) && entry.target().equals(device.toString())));
+
+            service.release(operator);
+            assertThrows(ExecutionException.class, () -> waitFor(service.audit(operator, target.name())));
+            assertThrows(ExecutionException.class, () -> waitFor(service.lock(target.name(), false, true, operator)));
+            assertTrue(waitFor(service.lock(target.name(), false, true)));
+            assertTrue(waitFor(service.report(target.name(), false, true)).contains("CONSOLE ACCOUNT_LOCKED"));
+        }
+    }
+
     @Test public void adminDirectoryFiltersByDomainAndNameAndRollsBackAnAbandonedChange() throws Exception {
         try (var service = start("OPEN")) {
             var owner = prepare(service, firstKey, "");
@@ -574,7 +609,11 @@ public class AccountServiceTest {
                     null,() -> checks.incrementAndGet()==1)));
             assertTrue(service.locallyEligible(owner));
             assertEquals(0,count("admin_events WHERE action='ACCOUNT_LOCKED'"));
-            assertEquals("ACTIVE",waitFor(service.adminPanel(owner,detail,AdminPanel.Action.SELECT,null,() -> true)).page().status());
+            var profile = waitFor(service.adminPanel(owner,detail,AdminPanel.Action.SELECT,null,() -> true)).page().profile();
+            assertEquals("ACTIVE", profile.status());
+            assertEquals(owner.accountId(), profile.accountId());
+            assertEquals(player.uuid(), profile.minecraftId());
+            assertFalse(profile.onlineMode());
         }
     }
 

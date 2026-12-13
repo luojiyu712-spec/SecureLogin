@@ -1,7 +1,11 @@
 package com.securelogin.client;
+
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.network.chat.*;
+import net.minecraft.network.chat.CommonComponents;
+import net.minecraft.network.chat.Component;
+
+import static com.securelogin.client.AuthPanel.*;
+
 final class WaitingScreen extends DeviceScreen {
     final boolean replacement;
     WaitingScreen(DeviceScreen previous,boolean replacement) {
@@ -9,13 +13,12 @@ final class WaitingScreen extends DeviceScreen {
         this.replacement=replacement;
     }
     @Override protected void init() {
-        addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL,b -> onClose()).bounds(width/2-80,height/2+20,160,20).build(AuthPanel.Control::new));
+        layout(title, 282, 144);
+        button(CommonComponents.GUI_CANCEL, null, Style.NORMAL, left, bottom - 20, inner, this::onClose);
     }
-    @Override public void render(GuiGraphics g,int x,int y,float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, height/2-42, height/2+40, 275);
-        AuthPanel.title(g, font, title,width/2,height/2-40,AuthPanel.TEXT);
-        g.drawCenteredString(font,Component.translatable("securelogin.pair",challenge.pairing(replacement)),width/2,height/2-14,AuthPanel.WARNING);
-        super.render(g,x,y,delta);
+
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
+        paragraph(g, Component.translatable("securelogin.pair", challenge.pairing(replacement)), top + 7, AMBER);
+        waiting(g, top + 30);
     }
 }

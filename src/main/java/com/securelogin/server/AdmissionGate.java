@@ -145,8 +145,15 @@ public final class AdmissionGate<K> {
         leases.remove(connection);
     }
 
-    public synchronized String sessions() {
-        return "Pending authentication="+pending.size()+" | reserved or online="+leases.size();
+    public record Counts(int pending, int reservedOrOnline) {}
+
+    public synchronized Counts counts() {
+        return new Counts(pending.size(), leases.size());
+    }
+
+    public String sessions() {
+        var counts = counts();
+        return "Pending authentication="+counts.pending()+" | reserved or online="+counts.reservedOrOnline();
     }
 
     public synchronized void clear() {

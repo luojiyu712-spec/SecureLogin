@@ -39,8 +39,8 @@ final class AdminStore {
         sql.executeUpdate("CREATE INDEX audit_account ON audit_logs(account_id,created_at)");
     }
 
-    static void event(Connection db,String domain,String name,String action) throws SQLException {
-        event(db, domain, name, action, "CONSOLE");
+    static String actor(UUID operator) {
+        return operator == null ? "CONSOLE" : "OP/" + operator;
     }
 
     static void event(Connection db,String domain,String name,String action,String actor) throws SQLException {
@@ -61,7 +61,7 @@ final class AdminStore {
         }
     }
 
-    static void issue(Connection db,String name,String domain,String token,ManagementPolicy policy) throws Exception {
+    static void issue(Connection db,String name,String domain,String token,ManagementPolicy policy,String actor) throws Exception {
         try (var q=db.prepareStatement("""
             INSERT INTO admin_recovery(account_id,token_hash,expires_at)
             SELECT account_id,?,? FROM accounts WHERE domain=? AND username=? AND account_status='ACTIVE'
@@ -70,7 +70,7 @@ final class AdminStore {
             q.setBytes(1,AccountStore.digest(token)); q.setLong(2,System.currentTimeMillis()+policy.recoveryMinutes()*60_000L);
             q.setString(3,domain); q.setString(4,name);
             if(q.executeUpdate()!=1) throw new SQLException("Active account required");
-            event(db,domain,name,"RECOVERY_ISSUED");
+            event(db,domain,name,"RECOVERY_ISSUED",actor);
         }
     }
 
@@ -112,6 +112,13 @@ final class AdminStore {
     }
 
     static String info(Connection db,String name,String domain) throws SQLException {
+        var profile = profile(db, name, domain);
+        if (profile == null) return "No matching account";
+        return name+" ("+domain+") "+profile.status()+" | account="+profile.accountId()+" | minecraft="+profile.minecraftId()
+                +" | trusted="+profile.trusted()+" | TOTP="+profile.totp();
+    }
+
+    private static Profile profile(Connection db, String name, String domain) throws SQLException {
         try(var q=db.prepareStatement("""
             SELECT account_id,account_status,minecraft_uuid,
             (SELECT count(*) FROM trusted_devices d WHERE d.account_id=a.account_id AND device_status='TRUSTED'),
@@ -120,49 +127,44 @@ final class AdminStore {
             """)) {
             q.setString(1,name); q.setString(2,domain);
             try(var row=q.executeQuery()) {
-                if(!row.next()) return "No matching account";
-                return name+" ("+domain+") "+row.getString(2)+" | account="+row.getString(1)+" | minecraft="+row.getString(3)
-                        +" | trusted="+row.getInt(4)+" | TOTP="+(row.getInt(5)!=0);
+                if(!row.next()) return null;
+                return new Profile(UUID.fromString(row.getString(1)), UUID.fromString(row.getString(3)),
+                        domain.equals("online"), row.getString(2), row.getInt(4), row.getBoolean(5));
             }
         }
     }
 
     static String audit(Connection db,String name,String domain) throws SQLException {
+        var entries = entries(db,name,domain);
+        if (entries.isEmpty()) return "No audit records";
+        var lines = new StringJoiner("\n");
+        for (var entry : entries) {
+            lines.add(Instant.ofEpochMilli(entry.time())+" "+entry.actor()+" "+entry.action()+" "+entry.target());
+        }
+        return lines.toString();
+    }
+
+    static List<Entry> entries(Connection db, String name, String domain) throws SQLException {
         try(var q=db.prepareStatement("""
             SELECT at,action,actor,target FROM (
               SELECT at,action,actor,'' AS target FROM admin_events WHERE domain=? AND username=?
               UNION ALL SELECT l.created_at,l.action,l.actor_type||COALESCE('/'||l.actor_id,''),
               l.device_id FROM audit_logs l JOIN accounts a ON a.account_id=l.account_id WHERE a.domain=? AND a.username=?
               UNION ALL SELECT h.at,h.event,'LOGIN','' FROM login_history h JOIN accounts a ON a.account_id=h.account_id WHERE a.domain=? AND a.username=?
-            ) ORDER BY at DESC LIMIT 50
+            ) ORDER BY at DESC LIMIT ?
             """)) {
             for(int i=1;i<=5;i+=2) {q.setString(i,domain); q.setString(i+1,name);}
-            List<String> lines=new ArrayList<>();
-            try(var r=q.executeQuery()) { while(r.next()) lines.add(Instant.ofEpochMilli(r.getLong(1))+" "+r.getString(3)+" "+r.getString(2)+" "+r.getString(4)); }
-            return lines.isEmpty() ? "No audit records" : String.join("\n",lines);
+            q.setInt(7,AdminPanel.AUDIT_LIMIT);
+            var result = new ArrayList<Entry>();
+            try (var r=q.executeQuery()) {
+                while (r.next()) result.add(new Entry(r.getLong(1),r.getString(2),r.getString(3),r.getString(4)));
+            }
+            return List.copyOf(result);
         }
     }
     static Page panel(Connection db, String domain, Query query) throws SQLException {
-        String status = "";
-        int trusted = 0;
-        boolean totp = false;
-        if (!query.directory()) {
-            try (var q = db.prepareStatement("""
-                    SELECT a.account_status,
-                        (SELECT count(*) FROM trusted_devices d WHERE d.account_id=a.account_id AND device_status='TRUSTED'),
-                        EXISTS(SELECT 1 FROM account_totp t WHERE t.account_id=a.account_id)
-                    FROM accounts a WHERE a.domain=? AND a.username=?
-                    """)) {
-                q.setString(1, domain);
-                q.setString(2, query.account());
-                try (var row = q.executeQuery()) {
-                    if (!row.next()) throw new SQLException("Unknown account");
-                    status = row.getString(1);
-                    trusted = row.getInt(2);
-                    totp = row.getBoolean(3);
-                }
-            }
-        }
+        Profile profile = query.directory() ? null : profile(db,query.account(),domain);
+        if (!query.directory() && profile == null) throw new SQLException("Unknown account");
         String sql = query.directory() ? """
                 SELECT account_id,username,account_status FROM accounts
                 WHERE domain=? AND instr(normalized_username,lower(?))>0 ORDER BY normalized_username
@@ -182,7 +184,7 @@ final class AdminStore {
         }
         boolean more = rows.size() > AdminPanel.PAGE_SIZE;
         if (more) rows.remove(AdminPanel.PAGE_SIZE);
-        return new Page(status, trusted, totp, List.copyOf(rows), more);
+        return new Page(profile, List.copyOf(rows), more);
     }
 
     private AdminStore() {}

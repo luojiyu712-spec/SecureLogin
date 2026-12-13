@@ -10,10 +10,11 @@ final class DeviceCheckScreen extends DeviceScreen {
         super("securelogin.check_trusted_device", parent, connection, challenge);
     }
 
-    @Override public void render(GuiGraphics g, int x, int y, float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, height/2-4, height/2+4, 260);
-        AuthPanel.title(g, font, title, width/2, height/2-4, AuthPanel.TEXT);
-        super.render(g,x,y,delta);
+    @Override protected void init() {
+        layout(title, 278, 96);
+    }
+
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
+        waiting(g, top + 8);
     }
 }

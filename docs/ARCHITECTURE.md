@@ -12,7 +12,7 @@
 | `server/LoginService`、`mixin/LoginListenerMixin` | Forge 协商 future、连接关闭监听、硬截止、接纳前在线检查、放置前复核和放置后状态提交 |
 | `transport/`、TLS 相关 Mixin、`client/ClientPinPrompt` | 在游戏握手前建立 TLS 1.3，核对目标地址的服务器公钥指纹，保护远程登录直到连接关闭。列表 STATUS 可使用明文 |
 | `network/LoginProtocol`、`network/LoginMessages`、`network/DeviceChallenge` | 协议 4 的有界凭证消息、隔离轮询事务与设备签名挑战、注册/迁移/恢复阶段 |
-| `server/account/`、`server/InviteCommand` | SQLite 账号与邀请、迁移保护、Argon2id 和尝试限流。专用服本地控制台可签发一次性邀请码 |
+| `server/account/`、`server/InviteCommand` | SQLite 账号与邀请、迁移保护、Argon2id 和尝试限流。本地控制台和游戏内 4 级 OP 可签发一次性邀请码 |
 | `client/DeviceKeyStore`、登录与恢复界面 | 按服务器和账号保存密钥、签名、显示恢复码并取得保存确认、提交一次性恢复码 |
 | `src/fixture`、`src/test` | 真实客户端界面驱动及 JUnit 测试。第三阶段专用服直接加载交付包；测试驱动只操作客户端 |
 
@@ -55,6 +55,6 @@
 
 ## 管理、授权和配置边界
 
-`InviteCommand` 注册本地控制台命令；`AdminStore` 在账号库的单 DB 工作者上读取或改变状态。管理员签发凭证与玩家兑换使用不同事务；后者须再通过原连接的密码、签名、设备和会话校验。锁定和解锁都会推进账号代次，排队的旧挑战和许可不能在解锁后恢复效力。设备撤销或封禁推进公钥记录的修订号。管理动作与审计在同一 SQLite 事务内提交。
+`InviteCommand` 为本地控制台和游戏内 4 级 OP 注册管理命令，执行时校验玩家的在线会话；`AdminStore` 在账号库的单 DB 工作者上读取或改变状态。管理员签发凭证与玩家兑换使用不同事务；后者须再通过原连接的密码、签名、设备和会话校验。锁定和解锁都会推进账号代次，排队的旧挑战和许可不能在解锁后恢复效力。设备撤销或封禁推进公钥记录的修订号。管理动作与审计在同一 SQLite 事务内提交。
 
 新的认证会话持有在线审批策略快照；账号查询返回本轮的注册规则、设备上限与账号代次。重载验证通过后才发布新策略。保留期限清理在数据库工作线程执行。共享的消息类型与服务端处理器位于通用源集，客户端界面通过 Forge 的侧别分派进入；专用服类加载结果见[发行测试](PHASE6_TESTING.md)。

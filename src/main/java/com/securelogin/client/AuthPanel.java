@@ -1,26 +1,164 @@
 package com.securelogin.client;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.List;
 import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.FastColor;
 import net.minecraft.util.Mth;
 
-/** Shared surfaces for the authentication screens, in scaled GUI coordinates. */
+/** Common rendering primitives for the player and administrator screens. */
 final class AuthPanel {
     static final int TEXT = 0xfffaf9fc;
-    static final int SECONDARY = 0xffc5c1cd;
-    static final int ACCENT = 0xffc7b8ff;
-    static final int WARNING = 0xffffd58c;
-    static final int ERROR = 0xffffaaa9;
-    static final int SUCCESS = 0xffa1dfb7;
-    private static final int EDGE = 0xff56535e;
-    private static final int SURFACE = 0xff282830;
-    private long firstFrame = -1;
+    static final int BG = 0xff1d1c2b;
+    static final int EDGE = 0xff49465e;
+    static final int MUTED = 0xffb0acc6;
+    static final int SURFACE = 0xff2a293c;
+    static final int LILAC = 0xffccbcff;
+    static final int MINT = 0xff87e5bd;
+    static final int ROSE = 0xffffa5b2;
+    static final int AMBER = 0xffffce8f;
+    private static final ResourceLocation SKY = ResourceLocation.fromNamespaceAndPath("securelogin","textures/gui/admin_sky.png");
+    private static final ResourceLocation ICONS = ResourceLocation.fromNamespaceAndPath("securelogin","textures/gui/admin_icons.png");
+
+    // Coordinates in the 128 x 64 atlas, in reading order at a 16-pixel stride.
+    enum Icon {
+        USERS, SIGNAL, MAIL, SETTINGS, PERSON, DEVICE, HISTORY, CLOSE,
+        BACK, PREV, NEXT, SEARCH, COPY, REFRESH, LOCK, UNLOCK,
+        KEY, BLOCK, CHECK, FILE, SHIELD, WARNING, EYE, EYE_OFF,
+        TRASH, EDIT;
+
+        void draw(GuiGraphics g, int x, int y, int ink) {
+            RenderSystem.enableBlend();
+            g.setColor((ink >> 16 & 255) / 255f, (ink >> 8 & 255) / 255f, (ink & 255) / 255f, 1);
+            g.blit(ICONS,x,y,ordinal()%8*16,ordinal()/8*16,12,12,128,64);
+            g.setColor(1,1,1,1);
+            RenderSystem.disableBlend();
+        }
+    }
+
+    static void crest(GuiGraphics g, int x, int y) {
+        RenderSystem.enableBlend();
+        g.blit(ICONS,x,y,64,44,20,20,128,64);
+        RenderSystem.disableBlend();
+    }
+
+    static float ease(long since, int duration) {
+        double scale = Minecraft.getInstance().options.screenEffectScale().get();
+        if (scale == 0) return 1;
+        float t = Math.min(1, (Util.getMillis() - since) / (float)(duration * scale));
+        return 1 - (1-t)*(1-t)*(1-t);
+    }
+
+    static void window(GuiGraphics g, int x, int y, int width, int height) {
+        int right = x + width, bottom = y + height;
+        rounded(g,x-3,y+1,right+3,bottom+5,0x38050712);
+        rounded(g,x-1,y+2,right+1,bottom+3,0x79050712);
+        rounded(g,x,y,right,bottom,0xff696381);
+        rounded(g,x+1,y+1,right-1,bottom-1,BG);
+        g.fill(x+2,y+1,right-2,y+37,0xff25233d);
+        int span = Math.min(320,width-4);
+        g.blit(SKY,right-2-span,y+1,320-span,0,span,36,320,36);
+        if (Minecraft.getInstance().options.screenEffectScale().get() > 0) {
+            for (int i=0; i<3; i++) {
+                double glow = Math.sin(Util.getMillis() * .0022 + i*2.1);
+                int sx=right-153+i*42, sy=y+6+(i==1 ? 5 : 0);
+                int light = ((int)(106+90*glow)<<24) | 0xffedd6;
+                g.fill(sx,sy-1,sx+1,sy+2,light);
+                g.fill(sx-1,sy,sx+2,sy+1,light);
+            }
+        }
+        g.fill(x+1,y+37,right-1,y+38,0xff4b4667);
+    }
+
+    static String fit(Font font, String text, int width) {
+        if (font.width(text) <= width) return text;
+        return font.plainSubstrByWidth(text, Math.max(0, width - font.width("…"))) + "…";
+    }
+
+    static int tint(String state) {
+        return switch (state) {
+            case "ACTIVE", "TRUSTED" -> MINT;
+            case "BLOCKED", "LOCKED" -> ROSE;
+            case "REVOKED" -> MUTED;
+            default -> AMBER;
+        };
+    }
+
+    static void badge(GuiGraphics g, Font font, String text, int left, int cy, int ink) {
+        rounded(g,left,cy-7,left+font.width(text)+15,cy+7,FastColor.ARGB32.lerp(.14f,BG,ink));
+        g.fill(left+4,cy-1,left+7,cy+2,ink);
+        g.drawString(font,text,left+10,cy-4,ink,false);
+    }
+
+    enum Style { TAB, ACTIVE_TAB, GHOST, NORMAL, PRIMARY, DANGER, ROW }
+
+    static class Control extends Button {
+        final Transition hover = new Transition();
+        private final Icon icon;
+        private final Style style;
+        private final boolean iconOnly;
+
+        Control(Builder builder, Icon icon, Style style, boolean iconOnly) {
+            super(builder);
+            this.icon = icon;
+            this.style = style;
+            this.iconOnly = iconOnly;
+        }
+
+        @Override protected void renderWidget(GuiGraphics g, int mx, int my, float delta) {
+            int x = getX(), y = getY(), right = x+getWidth(), bottom = y+getHeight();
+            boolean focus = isFocused() && Minecraft.getInstance().getLastInputType().isKeyboard();
+            float t = hover.value(active && (isHovered() || focus));
+            int ink = switch (style) {
+                case DANGER -> ROSE;
+                case ACTIVE_TAB -> LILAC;
+                case PRIMARY -> 0xff211a38;
+                case TAB, GHOST -> FastColor.ARGB32.lerp(t,MUTED,TEXT);
+                default -> TEXT;
+            };
+            int fill = switch (style) {
+                case PRIMARY -> FastColor.ARGB32.lerp(t,0xffbfabfa,0xffdfd2ff);
+                case DANGER -> FastColor.ARGB32.lerp(t,0xff492b3e,0xff68364d);
+                case ACTIVE_TAB -> 0xff38334f;
+                case TAB, GHOST -> FastColor.ARGB32.lerp(t,0x002f2d43,0xff403857);
+                case ROW -> FastColor.ARGB32.lerp(t,SURFACE,0xff3e3856);
+                case NORMAL -> FastColor.ARGB32.lerp(t,0xff37344c,0xff51486c);
+            };
+            if (!active && style != Style.ROW) { fill = 0xff262534; ink = 0xff868198; }
+            if (style == Style.TAB || style == Style.ACTIVE_TAB) {
+                g.fill(x,y,right,bottom,fill);
+            } else {
+                rounded(g,x,y,right,bottom,fill);
+                if (style == Style.ROW && t > 0) {
+                    int span = Math.round(t*(getHeight()/2-4));
+                    g.fill(x,y+getHeight()/2-span,x+2,y+getHeight()/2+span,LILAC);
+                }
+            }
+            if (focus) g.renderOutline(x,y,getWidth(),getHeight(),LILAC);
+            content(g, Minecraft.getInstance().font, ink, t);
+        }
+
+        protected void content(GuiGraphics g, Font font, int ink, float hover) {
+            int mid = getY()+getHeight()/2;
+            int textWidth = iconOnly ? 0 : font.width(getMessage());
+            int gap = iconOnly ? 0 : 4;
+            boolean showIcon = icon != null && textWidth + gap + 16 <= getWidth();
+            int span = textWidth + (showIcon ? 12 + gap : 0);
+            int left = getX() + (getWidth()-span)/2;
+            if (showIcon) {
+                icon.draw(g,left,mid-6,ink);
+                left += 12 + gap;
+            }
+            if (iconOnly) return;
+            if (textWidth > getWidth()-4) renderScrollingString(g,font,2,ink);
+            else g.drawString(font,getMessage(),left,mid-4,ink,false);
+        }
+    }
 
     // Advance by elapsed time so hover and focus can reverse mid-transition.
     static final class Transition {
@@ -46,103 +184,19 @@ final class AuthPanel {
         g.fill(left + 2, bottom - 1, right - 2, bottom, color);
     }
 
-    void draw(GuiGraphics g, int width, int height, int contentTop, int contentBottom, int contentWidth) {
-        int left = Math.max(2, (width - contentWidth) / 2 - 9);
-        int right = width - left;
-        int top = Math.max(1, contentTop - 9);
-        int bottom = Math.min(height - 1, contentBottom + 7);
-        long now = Util.getMillis();
-        if (firstFrame < 0) firstFrame = now;
-        double scale = Minecraft.getInstance().options.screenEffectScale().get();
-        float reveal = scale == 0 ? 1 : (float)Math.min(1, (now-firstFrame)/(200*scale));
-        g.fillGradient(0, 0, width, height, FastColor.ARGB32.lerp(reveal, 0x503a3449, 0xb43a3449), 0xc121242c);
-        rounded(g, left - 1, top + 2, right + 1, bottom + 3, 0x66000000);
-        rounded(g, left, top, right, bottom, EDGE);
-        rounded(g, left + 1, top + 1, right - 1, bottom - 1, SURFACE);
-        int divider = contentTop + 12;
-        if (divider + 4 < bottom) {
-            g.fillGradient(left + 2, top + 1, right - 2, divider, 0xff4c465b, 0xff353440);
-            g.fill(left + 1, divider, right - 1, divider + 1, EDGE);
-            int span = Math.round((right - left - 4) * .18f * reveal);
-            g.fill(width/2-span, divider, width/2+span, divider+1, ACCENT);
-        }
-    }
-
-    static void title(GuiGraphics g, Font font, Component title, int center, int y, int color) {
-        int left = center - (font.width(title) + 16) / 2;
-        // Small padlock in the title bar, drawn at the same pixel scale as the font.
-        g.fill(left + 3, y - 1, left + 7, y, ACCENT);
-        g.fill(left + 2, y, left + 3, y + 4, ACCENT);
-        g.fill(left + 7, y, left + 8, y + 4, ACCENT);
-        rounded(g, left, y + 3, left + 10, y + 10, ACCENT);
-        g.fill(left + 4, y + 5, left + 6, y + 8, SURFACE);
-        g.drawString(font, title, left + 16, y, color, false);
-    }
-
     static void drawCodes(GuiGraphics g, Font font, int centerX, int top, int availableWidth, List<String> codes) {
         int half = (availableWidth - 6) / 2;
         boolean columns = codes.stream().allMatch(code -> font.width(code) + 8 <= half);
         for (int i = 0; i < codes.size(); i++) {
             int cellWidth = columns ? half : availableWidth;
             int left = centerX - availableWidth / 2 + (columns && i >= 5 ? half + 6 : 0);
-            int row = top + (columns ? (i % 5) * 21 : i * 11);
+            int row = top + (columns ? (i % 5) * 21 : i * 10);
             int height = columns ? 18 : 10;
-            rounded(g, left, row, left + cellWidth, row + height, 0xff403e46);
+            rounded(g, left, row, left + cellWidth, row + height, SURFACE);
             String code = codes.get(i);
             g.drawString(font, code, left + (cellWidth - font.width(code)) / 2, row + (height - font.lineHeight) / 2, TEXT, false);
         }
     }
 
-    static class Control extends Button {
-        private final boolean primary;
-        private final Transition hover = new Transition();
-
-        Control(Builder builder) { this(builder, false); }
-
-        static Control primary(Builder builder) { return new Control(builder, true); }
-
-        private Control(Builder builder, boolean primary) {
-            super(builder);
-            this.primary = primary;
-        }
-
-        @Override protected void renderWidget(GuiGraphics g, int mx, int my, float delta) {
-            int x = getX(), y = getY(), right = x + getWidth(), bottom = y + getHeight();
-            boolean emphasized = primary && active;
-            float amount = hover.value(active && isHoveredOrFocused());
-            int fill = !active ? 0xff34343b : emphasized
-                    ? FastColor.ARGB32.lerp(amount, 0xff695496, 0xff866ab5)
-                    : FastColor.ARGB32.lerp(amount, 0xff393942, 0xff514c60);
-            int border = active && isFocused() ? TEXT : emphasized ? ACCENT
-                    : FastColor.ARGB32.lerp(amount, EDGE, 0xff9c90b6);
-            rounded(g, x, y, right, bottom, border);
-            rounded(g, x + 1, y + 1, right - 1, bottom - 1, fill);
-            drawLabel(g, Minecraft.getInstance().font, active ? TEXT : 0xffaaa6b1);
-        }
-
-        protected void drawLabel(GuiGraphics g, Font font, int color) {
-            int textWidth = font.width(getMessage());
-            if (textWidth <= getWidth() - 6) {
-                g.drawString(font, getMessage(), getX() + (getWidth() - textWidth) / 2,
-                        getY() + (getHeight() - font.lineHeight) / 2 + 1, color, false);
-            } else {
-                renderScrollingString(g, font, 3, color);
-            }
-        }
-    }
-
-    static final class TrashButton extends Control {
-        TrashButton(Builder builder) { super(builder); }
-
-        @Override protected void drawLabel(GuiGraphics g, Font font, int color) {
-            int x = getX() + (getWidth() - 10) / 2;
-            int y = getY() + (getHeight() - 12) / 2;
-            int ink = isHoveredOrFocused() ? ERROR : color;
-            g.fill(x + 3, y, x + 7, y + 1, ink);
-            g.fill(x, y + 2, x + 10, y + 3, ink);
-            g.renderOutline(x + 1, y + 4, 8, 8, ink);
-            g.fill(x + 4, y + 6, x + 5, y + 10, ink);
-        }
-    }
-
+    private AuthPanel() {}
 }

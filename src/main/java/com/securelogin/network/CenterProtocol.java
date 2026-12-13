@@ -14,10 +14,11 @@ import net.minecraftforge.network.simple.SimpleChannel;
 
 public final class CenterProtocol {
     private record Open() {}
+    private static final String VERSION = "7";
     private static final SimpleChannel CHANNEL = NetworkRegistry.ChannelBuilder
-            .named(ResourceLocation.fromNamespaceAndPath("securelogin", "center")).networkProtocolVersion(() -> "6")
-            .clientAcceptedVersions(v -> "6".equals(v) || NetworkRegistry.ABSENT.version().equals(v) || NetworkRegistry.ACCEPTVANILLA.equals(v))
-            .serverAcceptedVersions("6"::equals).simpleChannel();
+            .named(ResourceLocation.fromNamespaceAndPath("securelogin", "center")).networkProtocolVersion(() -> VERSION)
+            .clientAcceptedVersions(v -> VERSION.equals(v) || NetworkRegistry.ABSENT.version().equals(v) || NetworkRegistry.ACCEPTVANILLA.equals(v))
+            .serverAcceptedVersions(VERSION::equals).simpleChannel();
 
     public static void register() {
         AdminPackets.register(CHANNEL);

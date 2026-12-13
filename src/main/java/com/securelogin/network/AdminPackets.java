@@ -41,26 +41,93 @@ final class AdminPackets {
         b.writeUUID(v.nonce()); b.writeUUID(v.replyTo());
         var q = v.query(); var p = v.page();
         b.writeUtf(q.filter(),16); b.writeInt(q.accountsPage()); b.writeUtf(q.account(),16); b.writeInt(q.devicesPage());
-        b.writeUtf(p.status(),32); b.writeInt(p.trusted()); b.writeBoolean(p.totp()); b.writeBoolean(p.more());
+        if (!q.directory()) {
+            var profile = p.profile();
+            b.writeUUID(profile.accountId());
+            b.writeUUID(profile.minecraftId());
+            b.writeBoolean(profile.onlineMode());
+            b.writeUtf(profile.status(),32);
+            b.writeVarInt(profile.trusted());
+            b.writeBoolean(profile.totp());
+        }
+        b.writeBoolean(p.more());
         b.writeCollection(p.rows(), (buf,row) -> {
             buf.writeUUID(row.id()); buf.writeUtf(row.name(),32); buf.writeUtf(row.status(),32);
         });
         b.writeUtf(v.notice(),32);
+        if (v.report() instanceof Audit audit) {
+            b.writeByte(1);
+            b.writeUtf(audit.name(),16);
+            b.writeCollection(audit.entries(), (buf,e) -> {
+                buf.writeLong(e.time());
+                buf.writeUtf(e.action(),64);
+                buf.writeUtf(e.actor(),80);
+                buf.writeUtf(e.target(),64);
+            });
+        } else if (v.report() instanceof Sessions sessions) {
+            b.writeByte(2);
+            b.writeVarInt(sessions.pending());
+            b.writeVarInt(sessions.reservedOrOnline());
+            b.writeVarInt(sessions.online());
+            b.writeVarInt(sessions.page());
+            b.writeCollection(sessions.players(), (buf,name) -> buf.writeUtf(name,16));
+        } else if (v.report() instanceof Handoff handoff) {
+            b.writeByte(3);
+            b.writeUtf(handoff.name(),16);
+            b.writeUtf(handoff.path(),128);
+        } else {
+            b.writeByte(0);
+        }
     }
 
     static View read(FriendlyByteBuf b) {
         var nonce = b.readUUID(); var replyTo = b.readUUID();
         var q = new Query(b.readUtf(16),b.readInt(),b.readUtf(16),b.readInt());
-        String status = b.readUtf(32); int trusted = b.readInt();
-        boolean totp = b.readBoolean(), more = b.readBoolean();
-        int count = b.readVarInt();
-        if (count < 0 || count > AdminPanel.PAGE_SIZE || q.accountsPage()<0 || q.devicesPage()<0)
+        Profile profile = q.directory() ? null : new Profile(b.readUUID(),b.readUUID(),b.readBoolean(),
+                b.readUtf(32),b.readVarInt(),b.readBoolean());
+        boolean more = b.readBoolean();
+        int count = readCount(b,AdminPanel.PAGE_SIZE);
+        if (q.accountsPage()<0 || q.devicesPage()<0)
             throw new IllegalArgumentException("Invalid admin page");
         var rows = new ArrayList<Row>(count);
         for (int i=0; i<count; i++) rows.add(new Row(b.readUUID(),b.readUtf(32),b.readUtf(32)));
-        var view = new View(nonce,replyTo,q,new Page(status,trusted,totp,List.copyOf(rows),more),b.readUtf(32));
+        var page = new Page(profile,List.copyOf(rows),more);
+        var view = new View(nonce,replyTo,q,page,b.readUtf(32),readReport(b));
         if (b.isReadable()) throw new IllegalArgumentException("Invalid admin view");
         return view;
+    }
+
+    private static int readCount(FriendlyByteBuf b, int limit) {
+        int count = b.readVarInt();
+        if (count < 0 || count > limit) throw new IllegalArgumentException("Invalid admin row count");
+        return count;
+    }
+
+    private static Report readReport(FriendlyByteBuf b) {
+        return switch (b.readUnsignedByte()) {
+            case 0 -> null;
+            case 1 -> {
+                String name = b.readUtf(16);
+                int count = readCount(b,AdminPanel.AUDIT_LIMIT);
+                var entries = new ArrayList<Entry>(count);
+                for (int i=0; i<count; i++) {
+                    entries.add(new Entry(b.readLong(), b.readUtf(64), b.readUtf(80), b.readUtf(64)));
+                }
+                yield new Audit(name, List.copyOf(entries));
+            }
+            case 2 -> {
+                int pending = b.readVarInt(), reserved = b.readVarInt(), online = b.readVarInt(), page = b.readVarInt();
+                int count = readCount(b,AdminPanel.SESSION_PAGE_SIZE);
+                if (pending < 0 || reserved < 0 || online < 0 || page < 0
+                        || (long)page * AdminPanel.SESSION_PAGE_SIZE + count > online)
+                    throw new IllegalArgumentException("Invalid session counts");
+                var names = new ArrayList<String>(count);
+                for (int i=0; i<count; i++) names.add(b.readUtf(16));
+                yield new Sessions(pending, reserved, online, page, List.copyOf(names));
+            }
+            case 3 -> new Handoff(b.readUtf(16), b.readUtf(128));
+            default -> throw new IllegalArgumentException("Unknown admin report");
+        };
     }
     private AdminPackets() {}
 }

@@ -48,18 +48,18 @@ final class PlayerAvatar {
                 skin = localSkin;
             }
         }
-        AuthPanel.rounded(g, x-2, y-2, x+size+2, y+size+2, 0xff777184);
+        AuthPanel.rounded(g, x-2, y-2, x+size+2, y+size+2, 0xff72688e);
         PlayerFaceRenderer.draw(g, skin, x, y, size, hat, false);
     }
 
-    void card(GuiGraphics g, Font font, int x, int y, int width, int size, Component subtitle) {
+    void card(GuiGraphics g, Font font, int x, int y, int width, int size, Component subtitle, int reserve) {
         int h = size + 10;
-        AuthPanel.rounded(g, x, y, x+width, y+h, 0xff423e4c);
+        AuthPanel.rounded(g, x, y, x+width, y+h, AuthPanel.SURFACE);
         draw(g, x+6, y+5, size);
         int textX = x+size+13;
-        int available = x+width-6-textX;
+        int available = x+width-6-textX-reserve;
         int textY = y+(h-21)/2;
-        g.drawString(font, font.plainSubstrByWidth(name, available), textX, textY, AuthPanel.TEXT, false);
-        g.drawString(font, font.substrByWidth(subtitle, available).getString(), textX, textY+12, AuthPanel.SECONDARY, false);
+        g.drawString(font, AuthPanel.fit(font, name, available), textX, textY, AuthPanel.TEXT, false);
+        g.drawString(font, AuthPanel.fit(font, subtitle.getString(), available), textX, textY+12, AuthPanel.MUTED, false);
     }
 }

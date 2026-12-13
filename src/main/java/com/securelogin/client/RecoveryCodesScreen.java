@@ -9,6 +9,8 @@ import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.network.NetworkEvent;
 
+import static com.securelogin.client.AuthPanel.*;
+
 final class RecoveryCodesScreen extends DeviceScreen {
     private List<String> codes;
     private boolean saved;
@@ -20,15 +22,14 @@ final class RecoveryCodesScreen extends DeviceScreen {
     }
 
     @Override protected void init() {
-        int w = Math.min(width - 20, 304);
-        int x = (width - w) / 2;
-        int y = top() + 157;
+        layout(title, 336, 228);
+        int y = bottom - 44;
         Button copy = addRenderableWidget(Button.builder(Component.translatable("securelogin.copy_codes"), button -> {
             if (canSubmit() && !codes.isEmpty()) {
                 RecoveryCodeCopy.copy(codes);
                 button.setMessage(Component.translatable("securelogin.codes_copied"));
             }
-        }).bounds(x, y, w / 2 - 2, 20).build(AuthPanel.Control::new));
+        }).bounds(left, y, inner / 2 - 2, 20).build(b -> new Control(b, Icon.COPY, Style.NORMAL, false)));
         copy.active = !saved;
         Button done = addRenderableWidget(Button.builder(Component.translatable("securelogin.codes_saved"), button -> {
             if (canSubmit() && !codes.isEmpty()) {
@@ -37,11 +38,9 @@ final class RecoveryCodesScreen extends DeviceScreen {
                 button.active = false;
                 copy.active = false;
             }
-        }).bounds(x + w / 2 + 2, y, w / 2 - 2, 20).build(AuthPanel.Control::primary));
+        }).bounds(left + inner / 2 + 2, y, inner / 2 - 2, 20).build(b -> new Control(b, Icon.CHECK, Style.PRIMARY, false)));
         done.active = !saved;
-        Button cancel = addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, button -> onClose())
-                .bounds(x, y + 24, w, 20).build(AuthPanel.Control::new));
-        setInitialFocus(cancel);
+        setInitialFocus(button(CommonComponents.GUI_CANCEL, null, Style.GHOST, left, bottom - 20, inner, this::onClose));
     }
 
     void answer(NetworkEvent.Context ctx, UUID query) {
@@ -60,22 +59,11 @@ final class RecoveryCodesScreen extends DeviceScreen {
         codes = List.of();
     }
 
-    private int top() {
-        return Math.max(3, (height - 204) / 2);
-    }
-
-    @Override public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, top(), top()+201, 340);
-        int y = top();
-        AuthPanel.title(g, font, title, width / 2, y, AuthPanel.TEXT);
-        int row = y + 16;
-        for (var line : font.split(Component.translatable(saved ? "securelogin.wait" : "securelogin.codes_note"),
-                Math.min(340, width - 18))) {
-            g.drawCenteredString(font, line, width / 2, row, AuthPanel.SECONDARY);
-            row += font.lineHeight + 1;
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
+        if (saved) waiting(g, top + 48);
+        else {
+            paragraph(g, Component.translatable("securelogin.codes_note"), top, AMBER);
+            drawCodes(g, font, width / 2, top + 23, inner, codes);
         }
-        AuthPanel.drawCodes(g, font, width/2, y+46, Math.min(304,width-20), codes);
-        super.render(g, mouseX, mouseY, delta);
     }
 }

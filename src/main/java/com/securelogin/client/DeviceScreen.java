@@ -10,8 +10,7 @@ import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 
-abstract class DeviceScreen extends Screen {
-    protected final AuthPanel panel = new AuthPanel();
+abstract class DeviceScreen extends PlayerScreen {
     final ConnectScreen parent;
     final Connection connection;
     final DeviceChallenge challenge;

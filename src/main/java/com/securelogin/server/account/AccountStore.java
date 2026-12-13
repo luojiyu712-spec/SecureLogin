@@ -516,10 +516,10 @@ final class AccountStore {
         }
     }
 
-    boolean restrictDevice(String name, boolean online, UUID device,boolean block,Runnable invalidate) throws SQLException {
+    boolean restrictDevice(String name, boolean online, UUID device,boolean block,UUID operator,Runnable invalidate) throws SQLException {
         try (var db = connect()) {
             db.setAutoCommit(false);
-            boolean changed = restrictDevice(db,name,online,device,block,null);
+            boolean changed = restrictDevice(db,name,online,device,block,operator);
             if (changed) invalidate.run();
             db.commit();
             return changed;
@@ -548,7 +548,7 @@ final class AccountStore {
         }
     }
 
-    void invite(String name, boolean online, String token, boolean enroll) throws Exception {
+    void invite(String name, boolean online, String token, boolean enroll, String actor) throws Exception {
         if (!enroll && rules.mode() == Mode.DISABLED) throw new IllegalStateException("Registration disabled");
         try (Connection db = connect()) {
             db.setAutoCommit(false);
@@ -569,7 +569,7 @@ final class AccountStore {
                 write.setBytes(1, digest(token)); write.setString(2, online ? "online" : "offline");
                 write.setString(3, name); write.setLong(4, now + 900_000L); write.setString(5, enroll ? "ENROLL" : "REGISTER");
                 write.executeUpdate();
-                AdminStore.event(db,online ? "online" : "offline",name,enroll ? "ENROLLMENT_ISSUED" : "INVITE_ISSUED");
+                AdminStore.event(db,online ? "online" : "offline",name,enroll ? "ENROLLMENT_ISSUED" : "INVITE_ISSUED",actor);
                 db.commit();
             } catch (Exception e) { db.rollback(); throw e; }
         }

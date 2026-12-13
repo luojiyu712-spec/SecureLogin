@@ -4,9 +4,10 @@ import com.securelogin.network.LoginProtocol;
 import java.util.UUID;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.network.NetworkEvent;
+
+import static com.securelogin.client.AuthPanel.*;
 
 final class PasswordResetScreen extends DeviceScreen {
     final boolean settingPassword;
@@ -22,8 +23,6 @@ final class PasswordResetScreen extends DeviceScreen {
         this.settingPassword = settingPassword;
     }
 
-    private int top() { return Math.max(3, (height - 148) / 2); }
-
     @Override public void tick() {
         super.tick();
         entry.tick();
@@ -31,22 +30,18 @@ final class PasswordResetScreen extends DeviceScreen {
     }
 
     @Override protected void init() {
-        int w = Math.min(296, width - 20);
-        int x = (width - w) / 2;
+        layout(title, 306, settingPassword ? 195 : 166);
         entry = field(settingPassword ? "securelogin.center.new_password" : "securelogin.recovery_code",
-                settingPassword ? "new_password" : "factor", x, top() + 45, w, entry);
-        if (settingPassword) confirmation = field("securelogin.confirm_password", "confirm_password", x, top() + 80, w, confirmation);
-        int y = top() + 125;
-        submit = addRenderableWidget(Button.builder(Component.translatable(settingPassword
-                ? "securelogin.reset_save" : "securelogin.reset_verify"), b -> submit())
-                .bounds(x, y, w/2 - 2, 20).build(AuthPanel.Control::primary));
+                settingPassword ? "new_password" : "factor", top + 17, entry);
+        if (settingPassword) confirmation = field("securelogin.confirm_password", "confirm_password", top + 56, confirmation);
+        submit = actions(Component.translatable(settingPassword ? "securelogin.reset_save" : "securelogin.reset_verify"),
+                settingPassword ? Icon.LOCK : Icon.CHECK, this::submit);
         submit.active = !submitted;
-        addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, b -> onClose()).bounds(x+w/2+2, y, w/2-2, 20).build(AuthPanel.Control::new));
         setInitialFocus(entry);
     }
 
-    private SecretEditBox field(String label, String hint, int x, int y, int w, SecretEditBox previous) {
-        var box = new SecretEditBox(font, x, y, w, Component.translatable(label), hint, key -> error = key);
+    private SecretEditBox field(String label, String hint, int y, SecretEditBox previous) {
+        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, key -> error = key);
         if (previous != null) box.takeValueFrom(previous);
         box.setEditable(!submitted);
         addRenderableWidget(box.visibilityButton());
@@ -88,21 +83,9 @@ final class PasswordResetScreen extends DeviceScreen {
         if (confirmation != null) confirmation.setValue("");
     }
 
-    @Override public void render(GuiGraphics g, int mx, int my, float delta) {
-        renderBackground(g);
-        panel.draw(g, width, height, top(), top()+146, 310);
-        AuthPanel.title(g, font, title, width/2, top(), AuthPanel.TEXT);
-        for (var box : children()) {
-            if (box instanceof SecretEditBox secret)
-                g.drawString(font, secret.getMessage(), secret.getX(), secret.getY()-10, AuthPanel.TEXT);
-        }
+    @Override protected void renderContent(GuiGraphics g, int mx, int my) {
         String hint = error != null ? error : submitted ? "securelogin.wait"
                 : settingPassword ? "securelogin.password_length" : "securelogin.reset_factor_hint";
-        int row = settingPassword ? top()+101 : top()+71;
-        for (var line : font.split(Component.translatable(hint), Math.min(300, width-16))) {
-            g.drawCenteredString(font, line, width/2, row, error == null ? AuthPanel.SECONDARY : AuthPanel.ERROR);
-            row += font.lineHeight;
-        }
-        super.render(g, mx, my, delta);
+        paragraph(g, Component.translatable(hint), top + (settingPassword ? 85 : 48), error == null ? MUTED : ROSE);
     }
 }

@@ -328,7 +328,19 @@ public final class AccountService implements AutoCloseable {
     }
 
     public CompletionStage<Boolean> restrictDevice(String name, boolean online, UUID device, boolean block) {
-        return submit(database, () -> store.restrictDevice(name,online,device,block,() -> invalidate(name,online,device)));
+        return restrictDevice(name, online, device, block, null);
+    }
+
+    // A null ticket denotes the local console. Recheck queued player operations on the DB worker.
+    private UUID operatorId(Ticket operator) throws java.sql.SQLException {
+        if (operator == null) return null;
+        if (!locallyEligible(operator) || !store.eligible(operator)) throw new SecurityException();
+        return operator.identity.uuid();
+    }
+
+    public CompletionStage<Boolean> restrictDevice(String name, boolean online, UUID device, boolean block, Ticket operator) {
+        return submit(database, () -> store.restrictDevice(name,online,device,block,operatorId(operator),
+                () -> invalidate(name,online,device)));
     }
 
     private void invalidate(String name, boolean online, UUID device) {
@@ -344,10 +356,15 @@ public final class AccountService implements AutoCloseable {
     }
 
     public CompletionStage<Boolean> lock(String name, boolean online, boolean lock) {
+        return lock(name, online, lock, null);
+    }
+
+    public CompletionStage<Boolean> lock(String name, boolean online, boolean lock, Ticket operator) {
         return submit(database, () -> {
+            String actor = AdminStore.actor(operatorId(operator));
             try(var db=store.connect()) {
                 db.setAutoCommit(false);
-                boolean changed=AdminStore.lock(db,name,online?"online":"offline",lock,"CONSOLE");
+                boolean changed=AdminStore.lock(db,name,online?"online":"offline",lock,actor);
                 if (changed) invalidate(name,online,null);
                 db.commit();
                 return changed;
@@ -370,7 +387,7 @@ public final class AccountService implements AutoCloseable {
                 switch (action) {
                     case LOCK, UNLOCK -> {
                         changed = AdminStore.lock(db,name,actor.domain(),action == AdminPanel.Action.LOCK,
-                                "OP/"+actor.uuid());
+                                AdminStore.actor(actor.uuid()));
                         notice = changed ? "saved" : "unchanged";
                     }
                     case REVOKE, BLOCK -> {
@@ -393,17 +410,22 @@ public final class AccountService implements AutoCloseable {
     }
 
     public CompletionStage<Path> issueRecovery(String name,boolean online) {
+        return issueRecovery(name, online, null);
+    }
+
+    public CompletionStage<Path> issueRecovery(String name, boolean online, Ticket operator) {
         return submit(database, () -> {
             if (name==null || !NAME.matcher(name).matches()) throw new IllegalArgumentException("Invalid account name");
+            String actor = AdminStore.actor(operatorId(operator));
             String token=token(16);
             Path file=PrivateHandoff.writeInto(directory.resolve("private-recovery"),token);
             try (var db=store.connect()) {
                 db.setAutoCommit(false);
-                AdminStore.issue(db,name,online?"online":"offline",token,store.policy);
+                AdminStore.issue(db,name,online?"online":"offline",token,store.policy,actor);
                 db.commit();
             } catch(Exception e) {
                 Files.deleteIfExists(file);
-                try(var db=store.connect()) { AdminStore.event(db,online?"online":"offline",name,"RECOVERY_ISSUE_FAILED"); }
+                try(var db=store.connect()) { AdminStore.event(db,online?"online":"offline",name,"RECOVERY_ISSUE_FAILED",actor); }
                 throw e;
             }
             return file;
@@ -419,14 +441,28 @@ public final class AccountService implements AutoCloseable {
         });
     }
 
-    public CompletionStage<Void> reload(Runnable publishApprovalSettings) {
+    public CompletionStage<AdminPanel.Audit> audit(Ticket operator, String name) {
         return submit(database, () -> {
+            try (var db = store.connect()) {
+                if (!locallyEligible(operator) || !store.eligible(db,operator)) throw new SecurityException();
+                return new AdminPanel.Audit(name, AdminStore.entries(db,name,operator.identity.domain()));
+            }
+        });
+    }
+
+    public CompletionStage<Void> reload(Runnable publishApprovalSettings) {
+        return reload(publishApprovalSettings, null);
+    }
+
+    public CompletionStage<Void> reload(Runnable publishApprovalSettings, Ticket operator) {
+        return submit(database, () -> {
+            String actor = AdminStore.actor(operatorId(operator));
             var next=ManagementPolicy.load(directory);
             var rules=store.readRules(next);
             try(var db=store.connect()) {
                 db.setAutoCommit(false);
                 if (rules.mode()==AccountStore.Mode.PROTECTED_OPEN && store.rules.mode()!=AccountStore.Mode.PROTECTED_OPEN) store.loadHistoricalNames(db);
-                AdminStore.event(db,"server","","CONFIG_RELOADED");
+                AdminStore.event(db,"server","","CONFIG_RELOADED",actor);
                 db.commit();
             }
             store.policy=next;
@@ -502,15 +538,24 @@ public final class AccountService implements AutoCloseable {
         finally { Arrays.fill(bytes, (byte) 0); }
     }
 
-    public CompletionStage<Path> issueInviteFile(String name, boolean online) { return issue(name, online, false); }
-    public CompletionStage<Path> issueEnrollmentFile(String name, boolean online) { return issue(name, online, true); }
+    public CompletionStage<Path> issueInviteFile(String name, boolean online) { return issueInviteFile(name, online, null); }
+    public CompletionStage<Path> issueEnrollmentFile(String name, boolean online) { return issueEnrollmentFile(name, online, null); }
 
-    private CompletionStage<Path> issue(String name, boolean online, boolean enroll) {
+    public CompletionStage<Path> issueInviteFile(String name, boolean online, Ticket operator) {
+        return issue(name, online, false, operator);
+    }
+
+    public CompletionStage<Path> issueEnrollmentFile(String name, boolean online, Ticket operator) {
+        return issue(name, online, true, operator);
+    }
+
+    private CompletionStage<Path> issue(String name, boolean online, boolean enroll, Ticket operator) {
         return submit(database, () -> {
             if (name == null || !NAME.matcher(name).matches()) throw new IllegalArgumentException("Invalid name");
+            String actor = AdminStore.actor(operatorId(operator));
             String token = token(24);
             Path file = PrivateHandoff.write(directory, token);
-            try { store.invite(name, online, token, enroll); }
+            try { store.invite(name, online, token, enroll, actor); }
             catch (Exception e) { Files.deleteIfExists(file); throw e; }
             return file;
         });

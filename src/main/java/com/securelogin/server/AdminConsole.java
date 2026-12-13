@@ -3,9 +3,12 @@ package com.securelogin.server;
 import com.securelogin.network.AdminPanel;
 import com.securelogin.network.AdminPanel.*;
 import com.securelogin.network.CenterProtocol;
+import com.securelogin.server.account.AccountService;
 import io.netty.util.AttributeKey;
-import java.util.List;
+import java.nio.file.Path;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.network.Connection;
@@ -23,15 +26,15 @@ public final class AdminConsole {
         boolean live() { return System.nanoTime() - expires < 0; }
     }
 
-    private static boolean permitted(ServerPlayer p) {
-        return p.hasPermissions(4) && p.getServer() != null
-                && p.getServer().getPlayerList().getPlayer(p.getUUID()) == p
-                && LoginService.onlineTicket(p.connection.connection) != null;
+    static AccountService.Ticket operatorTicket(ServerPlayer p) {
+        if (!p.hasPermissions(4) || p.getServer() == null
+                || p.getServer().getPlayerList().getPlayer(p.getUUID()) != p) return null;
+        return LoginService.onlineTicket(p.connection.connection);
     }
 
     public static int open(ServerPlayer p) {
         var connection = p.connection.connection;
-        if (!permitted(p) || !SecurityCenter.claimOpen(connection)) {
+        if (operatorTicket(p) == null || !SecurityCenter.claimOpen(connection)) {
             p.sendSystemMessage(Component.translatable("securelogin.admin.unavailable"));
             return 0;
         }
@@ -50,11 +53,16 @@ public final class AdminConsole {
         var attr = p.connection.connection.channel().attr(ACTIVE);
         var x = attr.get();
         if (x == null || x.view == null || !x.claimed.get() || !r.nonce().equals(x.view.nonce())) return;
-        if (!permitted(p) || !x.live()) { fail(p,x); return; }
+        var ticket = operatorTicket(p);
+        if (ticket == null || !x.live()) { fail(p,x); return; }
         var q = x.view.query();
         var page = x.view.page();
         Row row = r.index() >= 0 && r.index() < page.rows().size() ? page.rows().get(r.index()) : null;
         switch (r.action()) {
+            case AUDIT, SESSIONS, INVITE, ENROLL, RECOVERY, RELOAD -> {
+                runTool(p, ticket, x, r);
+                return;
+            }
             case SEARCH -> {
                 if (!q.directory() || !r.filter().matches("[a-zA-Z0-9_]{0,16}")) { fail(p,x); return; }
                 q = new Query(r.filter(), 0, "", 0);
@@ -71,7 +79,7 @@ public final class AdminConsole {
                 q = q.directory() ? new Query(q.filter(),next,"",0) : new Query(q.filter(),q.accountsPage(),q.account(),next);
             }
             case LOCK, UNLOCK -> {
-                if (q.directory() || (r.action() == Action.UNLOCK) != page.status().equals("LOCKED")) { fail(p,x); return; }
+                if (q.directory() || (r.action() == Action.UNLOCK) != page.profile().status().equals("LOCKED")) { fail(p,x); return; }
             }
             case REVOKE, BLOCK -> {
                 if (q.directory() || row == null || row.status().equals("BLOCKED")
@@ -79,6 +87,62 @@ public final class AdminConsole {
             }
         }
         load(p,x,q,r.action(),row == null ? null : row.id());
+    }
+
+    private static void runTool(ServerPlayer player, AccountService.Ticket ticket, Exchange exchange, Request request) {
+        var server = player.getServer();
+        var accounts = LoginService.accounts(server);
+        var view = exchange.view;
+        var query = view.query();
+        var profile = view.page().profile();
+        var action = request.action();
+        // Only invitations and exact-name audit lookups can target an unregistered name.
+        String name = query.directory() ? request.filter() : query.account();
+        boolean valid = switch (action) {
+            case INVITE -> query.directory() && name.matches("[A-Za-z0-9_]{1,16}");
+            case AUDIT -> name.matches("[A-Za-z0-9_]{1,16}");
+            case SESSIONS -> query.directory() && request.index() >= 0;
+            case RELOAD -> query.directory();
+            case ENROLL -> profile != null && profile.status().equals("PENDING_DEVICE_ENROLLMENT");
+            case RECOVERY -> profile != null && profile.status().equals("ACTIVE");
+            default -> false;
+        };
+        if (!valid || accounts == null) { fail(player,exchange); return; }
+
+        CompletionStage<? extends Report> work;
+        boolean online = server.usesAuthentication();
+        try {
+            work = switch (action) {
+                case SESSIONS -> CompletableFuture.completedFuture(LoginService.sessions(server,request.index()));
+                case AUDIT -> accounts.audit(ticket,name);
+                case INVITE -> accounts.issueInviteFile(name,online,ticket).thenApply(file -> handoff(name,file));
+                case ENROLL -> accounts.issueEnrollmentFile(name,online,ticket).thenApply(file -> handoff(name,file));
+                case RECOVERY -> accounts.issueRecovery(name,online,ticket).thenApply(file -> handoff(name,file));
+                case RELOAD -> LoginService.reload(server,ticket).thenApply(ignored -> null);
+                default -> throw new IllegalArgumentException("Unknown admin action");
+            };
+        } catch (RuntimeException invalidSettings) {
+            work = CompletableFuture.failedFuture(invalidSettings);
+        }
+        var connection = player.connection.connection;
+        work.whenComplete((report,error) -> server.execute(() -> {
+            if (!connection.isConnected() || connection.channel().attr(ACTIVE).get() != exchange) return;
+            if (!exchange.live() || operatorTicket(player) != ticket) { fail(player,exchange); return; }
+            String notice = error != null ? "failed" : action == Action.RELOAD ? "reloaded" : "";
+            reply(player,exchange,query,view.page(),notice,report);
+        }));
+    }
+
+    private static Handoff handoff(String name, Path file) {
+        // Return only the relative location. The credential stays on the server.
+        return new Handoff(name,"config/securelogin/" + file.getParent().getFileName() + "/" + file.getFileName());
+    }
+
+    private static void reply(ServerPlayer player, Exchange exchange, Query query, Page page, String notice, Report report) {
+        UUID replyTo = exchange.view == null ? AdminPanel.OPEN : exchange.view.nonce();
+        var view = new View(UUID.randomUUID(),replyTo,query,page,notice,report);
+        player.connection.connection.channel().attr(ACTIVE).set(new Exchange(view));
+        CenterProtocol.adminView(player,view);
     }
 
     private static void load(ServerPlayer p, Exchange x, Query query, Action action, UUID device) {
@@ -94,14 +158,11 @@ public final class AdminConsole {
                     if (error==null && result.notice().equals("saved") && !accounts.locallyEligible(ticket)) {
                         attr.set(null);
                         CenterProtocol.adminView(p,new View(UUID.randomUUID(),x.view.nonce(),HOME,
-                                new Page("",0,false,List.of(),false),"session_ended"));
+                                Page.EMPTY,"session_ended",null));
                         return;
                     }
-                    if (error!=null || !permitted(p) || !x.live()) { fail(p,x); return; }
-                    var view = new View(UUID.randomUUID(),x.view==null ? AdminPanel.OPEN : x.view.nonce(),
-                            query,result.page(),result.notice());
-                    attr.set(new Exchange(view));
-                    CenterProtocol.adminView(p,view);
+                    if (error!=null || operatorTicket(p) != ticket || !x.live()) { fail(p,x); return; }
+                    reply(p,x,query,result.page(),result.notice(),null);
                 }));
     }
 
@@ -109,7 +170,7 @@ public final class AdminConsole {
         if (!p.connection.connection.channel().attr(ACTIVE).compareAndSet(x,null)) return;
         if (x.view == null) p.sendSystemMessage(Component.translatable("securelogin.admin.unavailable"));
         else CenterProtocol.adminView(p,new View(UUID.randomUUID(),x.view.nonce(),HOME,
-                new Page("",0,false,List.of(),false),"unavailable"));
+                Page.EMPTY,"unavailable",null));
     }
     private AdminConsole() {}
 }
