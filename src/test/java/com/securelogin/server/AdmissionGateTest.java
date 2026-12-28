@@ -171,4 +171,30 @@ public class AdmissionGateTest {
         assertNotNull(gate.open("b", player, "local", 0, AdmissionGate.LIFETIME - 1));
         assertTrue(gate.expire("b", AdmissionGate.LIFETIME));
     }
+
+    @Test public void replacementCannotTargetAnUnplacedOrClosedSession() {
+        verify("old", player);
+        assertTrue(gate.admit("old", player, false, 3));
+        verify("retry", player);
+        assertFalse(gate.admit("retry", player, false, 4, "old"));
+        gate.placed("old");
+        gate.close("old");
+        assertFalse(gate.admit("retry", player, false, 5, "old"));
+        assertFalse(gate.reservedFor("retry", player));
+    }
+
+    @Test public void competingReconnectionsCannotReplaceThePendingWinnerOrItsSuccessor() {
+        verify("old", player);
+        assertTrue(gate.admit("old", player, false, 3));
+        gate.placed("old");
+        verify("first", player);
+        verify("second", player);
+        assertTrue(gate.admit("first", player, false, 4, "old"));
+        assertFalse(gate.admit("second", player, false, 5, "old"));
+        gate.close("old");
+        assertTrue(gate.reservedFor("first", player));
+        gate.placed("first");
+        assertFalse(gate.admit("second", player, false, 6, "old"));
+        assertEquals(1, gate.counts().reservedOrOnline());
+    }
 }

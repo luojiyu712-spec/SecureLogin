@@ -1,6 +1,6 @@
 # SecureLogin 登录与设备证明协议
 
-适用于 Minecraft 1.20.1、Forge 47.4.0 及以上的 47.x 版本。双方在 Forge 通道 `securelogin:login` 上声明版本字符串 `8`。SecureLogin 专用服要求客户端版本精确匹配。远程登录在同一条 TCP 连接上先完成 TLS 1.3，覆盖 Minecraft HANDSHAKE、LOGIN 和 PLAY。开启正版认证时，原版握手及加密也在 TLS 内执行。服务器列表 STATUS 可走明文，服务端在创建登录监听器前拒绝明文 LOGIN。客户端可以显式配置普通服务器例外。[服务器指纹与兼容设置](SECURITY_MODEL.md)
+适用于 Minecraft 1.20.1、Forge 47.4.0 及以上的 47.x 版本。双方在 Forge 通道 `securelogin:login` 上声明版本字符串 `8`。SecureLogin 专用服要求客户端的通道协议版本精确匹配。1.0.19 客户端兼容 1.0.18 服务端，Windows 本地密钥保护不改变挑战或签名格式。远程登录在同一条 TCP 连接上先完成 TLS 1.3，覆盖 Minecraft HANDSHAKE、LOGIN 和 PLAY。开启正版认证时，原版握手及加密也在 TLS 内执行。服务器列表 STATUS 可走明文，服务端在创建登录监听器前拒绝明文 LOGIN。客户端可以显式配置普通服务器例外。[服务器指纹与兼容设置](SECURITY_MODEL.md)
 
 ## 查询与设备挑战
 

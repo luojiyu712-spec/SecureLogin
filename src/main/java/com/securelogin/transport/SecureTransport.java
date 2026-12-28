@@ -144,6 +144,16 @@ public final class SecureTransport {
         });
     }
 
+    /** A dead peer can stall vanilla's disconnect write and leave the new login in DELAY_ACCEPT. */
+    public static void closeReplacedChannel(Channel old) {
+        if (!old.isOpen()) return;
+        // Give the disconnect packet a chance to flush, then let Netty close TLS asynchronously.
+        // Capture only the exact old channel, never look up a later session by player name or UUID.
+        old.eventLoop().schedule(() -> {
+            if (old.isOpen()) old.close();
+        }, 1, TimeUnit.SECONDS);
+    }
+
     public static void receivedIntention(Channel ch) {
         Runnable cleanup = ch.attr(PRELOGIN_CLEANUP).getAndSet(null);
         if (cleanup != null) cleanup.run();

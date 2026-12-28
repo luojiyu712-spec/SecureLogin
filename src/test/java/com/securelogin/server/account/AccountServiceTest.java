@@ -310,6 +310,78 @@ public class AccountServiceTest {
         }
     }
 
+    private void grant(AccountService service, AccountService.Ticket ticket, String code) throws Exception {
+        assertTrue(waitFor(service.finish(ticket, code, () -> true)));
+        assertTrue(waitFor(service.eligible(ticket, () -> true)));
+    }
+
+    @Test public void sameDeviceResumeRequiresFreshProofAndAnOnlineIncumbentButNotTheSameAddress() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            var context = waitFor(service.lookupContext(player));
+            assertNull(waitFor(service.prepare(player, "elsewhere", context, firstKey, SECRET.toCharArray(), "",
+                    () -> false, () -> true)));
+            var retry = waitFor(service.prepare(player, "elsewhere", context, firstKey, SECRET.toCharArray(), "",
+                    () -> true, () -> true));
+            assertTrue(waitFor(service.finish(retry, "", () -> true)));
+            service.joined(owner);
+            assertFalse(service.canResumeSession(retry, owner));
+            assertTrue(waitFor(service.eligible(retry, () -> true)));
+            assertTrue(service.canResumeSession(retry, owner));
+            assertFalse(service.canResumeSession(retry, retry));
+            assertFalse(service.canResumeSession(retry, null));
+            assertFalse(service.canResumeSession(null, owner));
+            service.release(owner);
+            assertFalse(service.canResumeSession(retry, owner));
+            assertTrue(service.locallyEligible(retry));
+        }
+    }
+
+    @Test public void anotherTrustedDeviceCannotResumeTheFirstEvenFromTheSameAddress() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            var code = owner.recoveryCodes().get(0);
+            grant(service, owner, "");
+            service.joined(owner);
+            var secondKey = anotherKey(7);
+            var second = prepare(service, secondKey, "");
+            grant(service, second, code);
+            assertFalse(service.canResumeSession(second, owner));
+            var retry = prepare(service, secondKey, "");
+            grant(service, retry, "");
+            assertFalse(service.canResumeSession(retry, owner));
+            assertFalse(service.canResumeSession(retry, second));
+            service.release(owner);
+            service.joined(second);
+            assertTrue(service.canResumeSession(retry, second));
+            assertTrue(waitFor(service.revoke(player.name(), false, second.deviceId())));
+            assertFalse(service.canResumeSession(retry, second));
+        }
+    }
+
+    @Test public void passwordlessResumeHonorsOptOutAndDeviceRevision() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            service.joined(owner);
+            center(service, owner, Action.ALLOW_PASSWORDLESS, owner.deviceId(), SECRET, "", null);
+            var retry = quick(service, firstKey, true);
+            grant(service, retry, "");
+            assertTrue(service.canResumeSession(retry, owner));
+            center(service, owner, Action.REQUIRE_PASSWORD, owner.deviceId(), SECRET, "", null);
+            assertFalse(service.canResumeSession(retry, owner));
+            assertTrue(service.locallyEligible(owner));
+
+            // Simulate a changed grant independent of in-memory ticket invalidation.
+            sql("UPDATE trusted_devices SET revision=revision+1");
+            var newer = prepare(service, firstKey, "");
+            grant(service, newer, "");
+            assertEquals(owner.deviceId(), newer.deviceId());
+            assertFalse(service.canResumeSession(newer, owner));
+        }
+    }
+
     @Test public void twoUnknownDevicesCannotConsumeTheSameCode() throws Exception {
         try (var service = start("OPEN")) {
             var initial = prepare(service, firstKey, "");

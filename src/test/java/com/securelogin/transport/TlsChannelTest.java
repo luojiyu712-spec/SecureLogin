@@ -2,6 +2,8 @@ package com.securelogin.transport;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.ssl.SslHandler;
 import org.junit.*;
@@ -11,6 +13,7 @@ import javax.net.ssl.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public class TlsChannelTest {
@@ -80,6 +83,34 @@ public class TlsChannelTest {
             for (var channel : new EmbeddedChannel[]{client, server}) {
                 try { channel.finishAndReleaseAll(); } catch (RuntimeException ignored) { /* rejected TLS sessions */ }
             }
+        }
+    }
+
+    @Test public void takeoverClosesOnlyTheReplacedTlsChannelAfterDisconnectGrace() throws Exception {
+        try (Pair old = new Pair(original, pin, p -> false);
+             Pair next = new Pair(original, pin, p -> false)) {
+            old.handshake();
+            next.handshake();
+            old.server.freezeTime();
+            // Leave vanilla's disconnect write pending. Its completion callback cannot close the socket.
+            old.server.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+                @Override public void flush(ChannelHandlerContext ctx) {
+                    ctx.pipeline().remove(this);
+                }
+            });
+            var pending = old.server.writeAndFlush(Unpooled.wrappedBuffer(new byte[]{1}));
+            assertFalse(pending.isDone());
+            SecureTransport.closeReplacedChannel(old.server);
+            old.server.advanceTimeBy(999, TimeUnit.MILLISECONDS);
+            old.server.runScheduledPendingTasks();
+            assertTrue(old.server.isOpen());
+            assertFalse(pending.isDone());
+            old.server.advanceTimeBy(1, TimeUnit.MILLISECONDS);
+            old.server.runScheduledPendingTasks();
+            assertFalse(old.server.isOpen());
+            assertTrue(pending.isDone());
+            assertTrue(next.server.isActive());
+            SecureTransport.closeReplacedChannel(old.server);
         }
     }
 

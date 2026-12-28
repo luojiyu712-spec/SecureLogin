@@ -119,10 +119,14 @@ public final class AdmissionGate<K> {
         Attempt a = pending.get(connection);
         if (a == null || a.state != State.VERIFIED || now - a.deadline >= 0
                 || !a.identity.equals(actual) || alreadyOnline) return false;
+        // The old channel may have closed between the player-list check and this reservation.
+        if (replacement != null) {
+            Lease old = leases.get(replacement);
+            if (old == null || !old.online() || !old.identity().equals(actual)) return false;
+        }
         for (var entry : leases.entrySet()) {
-            Lease lease = entry.getValue();
-            if (entry.getKey() == replacement && lease.online() && lease.identity().equals(actual)) continue;
-            Identity holder = lease.identity();
+            if (entry.getKey() == replacement) continue;
+            Identity holder = entry.getValue().identity();
             if (holder.normalized().equals(actual.normalized()) || holder.uuid().equals(actual.uuid())) return false;
         }
         leases.put(connection, new Lease(actual, false));

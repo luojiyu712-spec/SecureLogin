@@ -480,9 +480,6 @@ final class AccountStore {
     }
 
     boolean eligible(Connection db, AccountService.Ticket t) throws SQLException {
-        long revision = t.plan.previous() == null ? 1 : t.plan.previous().revision() +
-                (t.decision() == AccountService.Decision.RECOVERY ? 1 : 0);
-        String verifiedHash = t.replacement != null ? t.replacement : t.plan.before().hash();
         try (var q = db.prepareStatement("""
               SELECT 1 FROM accounts a JOIN trusted_devices d ON a.account_id=d.account_id
               WHERE a.account_id=? AND a.domain=? AND a.username=? AND a.normalized_username=? AND a.minecraft_uuid=?
@@ -491,8 +488,8 @@ final class AccountStore {
                 AND COALESCE((SELECT epoch FROM account_controls c WHERE c.account_id=a.account_id),0)=?
               """)) {
             q.setString(1, t.accountId().toString()); q.setString(2, t.identity.domain()); q.setString(3, t.identity.name());
-            q.setString(4, t.identity.key()); q.setString(5, t.identity.uuid().toString()); q.setString(6, verifiedHash);
-            q.setString(7, t.deviceId().toString()); q.setBytes(8, t.key); q.setLong(9, revision); q.setLong(10,t.plan.before().epoch());
+            q.setString(4, t.identity.key()); q.setString(5, t.identity.uuid().toString()); q.setString(6, t.verifiedHash());
+            q.setString(7, t.deviceId().toString()); q.setBytes(8, t.key); q.setLong(9, t.authorizedRevision()); q.setLong(10,t.plan.before().epoch());
             try (var row = q.executeQuery()) { return row.next(); }
         }
     }

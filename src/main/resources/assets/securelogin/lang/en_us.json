@@ -75,6 +75,7 @@
   "securelogin.binding_token": "One-time binding token from the server operator",
   "securelogin.binding_invalid": "Enter the complete 32-character binding token.",
   "securelogin.key_unavailable": "Cannot access the device key in user or launcher-private storage. Check its permissions and free space.",
+  "securelogin.key_locked": "Cannot unlock the device key. The file was preserved. Check the original Windows account and TPM. On a new PC, move the affected .device file aside, reconnect and authorize with your password and a recovery method.",
   "securelogin.codes_title": "Save your recovery codes",
   "securelogin.check_trusted_device": "Verifying trusted device…",
   "securelogin.codes_copied": "Codes copied",

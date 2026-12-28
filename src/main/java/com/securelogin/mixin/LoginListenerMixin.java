@@ -47,6 +47,12 @@ abstract class LoginListenerMixin {
         }
     }
 
+    @Inject(method = "handleAcceptedLogin()V", at = @At(value = "INVOKE_ASSIGN",
+            target = "Lnet/minecraft/server/players/PlayerList;getPlayerForLogin(Lcom/mojang/authlib/GameProfile;)Lnet/minecraft/server/level/ServerPlayer;"))
+    private void securelogin$finishTakeover(CallbackInfo ci) {
+        if (!connection.isMemoryConnection()) LoginService.finishTakeover(connection);
+    }
+
     @Inject(method = "placeNewPlayer", at = @At("HEAD"), cancellable = true)
     private void securelogin$checkPlacement(ServerPlayer player, CallbackInfo ci) {
         if (!connection.isMemoryConnection() && !LoginService.reservedFor(connection, player.getGameProfile())) {

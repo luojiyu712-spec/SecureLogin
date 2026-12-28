@@ -238,7 +238,13 @@ public final class LoginScreen extends DeviceScreen {
                     signer.update(challenge.signingBytes(encoded));
                     byte[] proof = signer.sign();
                     client.execute(() -> { if (screen.canSubmit()) ready.accept(encoded, proof); });
-                } catch (Exception e) {
+                } catch (DeviceKeyStore.Locked locked) {
+                    client.execute(() -> {
+                        if (!screen.canSubmit()) return;
+                        if (screen instanceof LoginScreen form) form.clearSecrets();
+                        screen.fail("securelogin.key_locked");
+                    });
+                } catch (Exception | LinkageError e) {
                     client.execute(() -> { if (screen.canSubmit()) unavailable.run(); });
                 }
             });

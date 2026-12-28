@@ -45,6 +45,7 @@ public final class LoginService {
         volatile boolean online;
         volatile OnlineRequests.Request<Connection> request, transfer;
         volatile Connection replacement;
+        boolean sameDeviceTakeover;
         private boolean closed;
 
         Session(Runtime owner, AccountService.Identity identity, String address) {
@@ -353,15 +354,23 @@ public final class LoginService {
                 }));
     }
 
-    private static void afterAuthentication(Connection c,Session s) {
-        var player=s.owner.server.getPlayerList().getPlayer(s.identity.uuid());
-        if (player!=null && s.config.policy()==ApprovalConfig.Policy.REQUIRE_ONLINE_APPROVAL) {
-            if (!openOffer(c,s,true)) { deny(c,"securelogin.approval_unavailable"); return; }
-            s.stage=LoginProtocol.Stage.WAIT_REPLACE;
-            if (!GATE.nextStep(c,System.nanoTime())) deny(c,"securelogin.expired");
-            return;
+    private static void afterAuthentication(Connection c, Session s) {
+        var player = s.owner.server.getPlayerList().getPlayer(s.identity.uuid());
+        if (player != null) {
+            var old = player.connection.connection;
+            if (s.config.allowSameDeviceTakeover() && s.owner.accounts.canResumeSession(s.ticket, onlineTicket(old))) {
+                // Pin this particular session. No disconnect until vanilla accepts the new login.
+                s.replacement = old;
+                s.sameDeviceTakeover = true;
+            } else if (s.config.policy() == ApprovalConfig.Policy.REQUIRE_ONLINE_APPROVAL) {
+                if (!openOffer(c,s,true)) { deny(c,"securelogin.approval_unavailable"); return; }
+                s.stage=LoginProtocol.Stage.WAIT_REPLACE;
+                if (!GATE.nextStep(c,System.nanoTime())) deny(c,"securelogin.expired");
+                return;
+            } else if (s.config.policy() == ApprovalConfig.Policy.ALLOW_AUTHENTICATED_REPLACE) {
+                s.replacement = old;
+            }
         }
-        if (player!=null && s.config.policy()==ApprovalConfig.Policy.ALLOW_AUTHENTICATED_REPLACE) s.replacement=player.connection.connection;
         if (!GATE.verified(c,System.nanoTime())) deny(c,"securelogin.expired");
     }
 
@@ -467,12 +476,21 @@ public final class LoginService {
         var old=players.getPlayer(actual.uuid());
         if (s.replacement!=null && (old==null || old!=players.getPlayerByName(actual.name())
                 || old.connection.connection!=s.replacement || !s.replacement.isConnected()
+                || (s.sameDeviceTakeover && !s.owner.accounts.canResumeSession(s.ticket, onlineTicket(s.replacement)))
                 || (s.transfer!=null && !s.transfer.valid(System.nanoTime())))) return Component.translatable("securelogin.denied");
         boolean alreadyOnline = occupied && s.replacement == null;
         if (!GATE.admit(connection, actual, alreadyOnline, System.nanoTime(), s.replacement))
             return Component.translatable(alreadyOnline ? "securelogin.already_online" : "securelogin.denied");
         cancelTimer(connection);
         return null;
+    }
+
+    /** Called only after vanilla has accepted this profile and sent the old player a disconnect. */
+    public static void finishTakeover(Connection connection) {
+        var session = connection.channel().attr(SESSION).get();
+        if (session != null && session.sameDeviceTakeover && session.replacement != null) {
+            SecureTransport.closeReplacedChannel(session.replacement.channel());
+        }
     }
 
     private static void cancelTimer(Connection connection) {
@@ -487,7 +505,14 @@ public final class LoginService {
     public static void placed(Connection connection) {
         GATE.placed(connection);
         var s=connection.channel().attr(SESSION).get();
-        if (s!=null) { s.online=true; s.request=null; s.transfer=null; s.replacement=null; s.owner.accounts.joined(s.ticket); }
+        if (s != null) {
+            s.online = true;
+            s.request = null;
+            s.transfer = null;
+            s.replacement = null;
+            s.sameDeviceTakeover = false;
+            s.owner.accounts.joined(s.ticket);
+        }
     }
 
     public static void stop() {

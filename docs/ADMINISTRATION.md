@@ -1,11 +1,11 @@
-# SecureLogin 1.0.17 服务器管理员使用指南
+# SecureLogin 1.0.19 服务器管理员使用指南
 
 从 1.0.15 起，已通过 SecureLogin 验证的 4 级 OP 可在游戏内直接执行下表全部管理指令。游戏内输入时加上 `/`，例如 `/securelogin admin info Alex`。本地控制台省略 `/`。管理面板 `/securelogin admin ui` 仅供游戏内 4 级 OP 使用。
 
 ## 首次安装与上线
 
 1. **安排维护并备份。** 正常停服，等服务端进程退出。保存世界目录（含 `playerdata/`）、`server.properties`、`ops.json`、`whitelist.json`、`usercache.json` 和旧账号系统的数据。保留原来的 `online-mode`、世界目录和玩家名大小写，以便原玩家取回对应的背包和权限。
-2. **两端安装同一版本。** 服务端与客户端均使用 Minecraft 1.20.1、Forge 47.4.0 或更高的 47.x 版本、Java 17。将 `securelogin-1.0.17.jar` 放进双方游戏实例各自的 `mods/`，移走旧版 SecureLogin JAR。项目构建好的文件位于 `build/libs/`。
+2. **两端安装同一版本。** 服务端与客户端均使用 Minecraft 1.20.1、Forge 47.4.0 或更高的 47.x 版本、Java 17。将 `securelogin-1.0.19.jar` 放进双方游戏实例各自的 `mods/`，移走旧版 SecureLogin JAR。项目构建好的文件位于 `build/libs/`。
 3. **在仅维护人员可连接的环境中首启。** 服务端会在 `config/securelogin/` 生成配置。新装默认 `registrationMode=OPEN`，包括预设 OP 在内，尚未注册的名称都可以直接注册。已有离线服首次加装时，建议先将 `accounts.properties` 中的 `registrationMode` 设为 `INVITE_ONLY`，在本地控制台执行 `securelogin admin reload`。通过原有联络渠道核实玩家，再按原名签发 `invite`，优先让 OP 及老玩家认领名称。
 4. **公布服务器指纹。** 将服务器地址和 `config/securelogin/identity/spki.sha256` 中完整的 64 位十六进制指纹发到玩家已知的公告渠道。只公开这个指纹，`identity/` 内的密钥库和密码由服主保管。玩家首次连接时核对全部字符，一致后选择「信任此公钥」。
 5. **验收后开放。** 用测试账号按所选策略注册，设置密码，保存十枚恢复码并确认。退出后用同一设备和密码重连，再用另一台设备验证授权流程。默认策略下，若原设备仍在线，新设备完成授权后还要等原设备退出再重连。老服另请一名已认领的老玩家核对背包和位置，并由 OP 确认管理面板可用。可直接转发[玩家上线公告](PLAYER_ANNOUNCEMENT.md)。
@@ -17,7 +17,8 @@
 | 想调整的行为 | 文件与设置 |
 |---|---|
 | 谁可以注册 | `accounts.properties` 的 `registrationMode`。新服默认 `OPEN`；`INVITE_ONLY` 或 `ADMIN_ONLY` 要求按名签发凭证；`DISABLED` 暂停新注册，已有账号仍可登录。旧服也可选 `PROTECTED_OPEN`，要求名单内的名称凭邀请认领；发现无法对应的旧玩家数据时，所有新注册均需邀请。 |
-| 同一账号从第二台设备登录 | `approvals.properties` 的 `duplicateLoginPolicy`。默认 `DENY_NEW` 保留原会话；`REQUIRE_ONLINE_APPROVAL` 要求原玩家另行批准会话替换；`ALLOW_AUTHENTICATED_REPLACE` 允许通过全部验证的新连接替换原会话。 |
+| 同一可信设备重连 | `approvals.properties` 的 `allowSameDeviceTakeover` 默认开启，升级时缺少该项也会开启。接管会断开旧客户端，无需它确认。设为 `false` 可让同设备也遵循下一行的策略。[接管条件](ONLINE_APPROVAL.md#重复登录) |
+| 其他重复登录 | `approvals.properties` 的 `duplicateLoginPolicy` 默认值为 `DENY_NEW`，保留原会话。`REQUIRE_ONLINE_APPROVAL` 要求原玩家另行批准会话替换。`ALLOW_AUTHENTICATED_REPLACE` 允许通过全部验证的新连接替换原会话。 |
 | 可信设备数量与人工恢复时限 | `management.properties` 的 `maximumTrustedDevices` 默认每账号 5 台，`recoveryMinutes` 默认 10 分钟。 |
 
 ## 游戏内账号管理
@@ -116,6 +117,7 @@ securelogin admin audit Alex
 ## 升级、备份与还原
 
 - **升级前**正常停服，保存同一时间点的世界、名单、配置、`config/securelogin/securelogin.db` 及仍存在的配套 WAL 文件。受控保存整个 `config/securelogin/identity/`，另行保管与数据库配套的 `config/securelogin/totp-master.key`。备份中排除已签发的明文交付文件。
+- **从 1.0.18 升级**时，Windows 玩家可先更新客户端，服务端仍使用 LOGIN 协议 8。仅更新服务端无法保护玩家本机的文件。请提醒玩家更新共用设备密钥的所有实例并保管好恢复码。加密后旧客户端无法读取该文件。怀疑迁移前的明文私钥泄露时，用 `blockdevice` 封禁原公钥，请玩家退出游戏并移走对应的旧文件，再重新授权新密钥。[Windows 设备密钥保护](TRUSTED_DEVICES.md#windows-设备密钥保护)
 - **从 1.0.6 或更早版本升级**时，提前确认玩家持有未用恢复码或已绑定验证器。旧设备需要重新绑定。若 `info` 显示历史账号处于 `PENDING_DEVICE_ENROLLMENT`，按上表签发 `enroll` 绑定码。
 - **还原或回退版本**时，先在独立目录恢复与目标 JAR 匹配的快照和密钥。对数据库副本执行 `PRAGMA quick_check;`，预期得到 `ok`。恢复旧库可能让已用恢复码和已撤销设备重新有效；对照快照后的审计记录处理受影响账号，再核对公开指纹并用测试账号登录，最后恢复对外服务。
 

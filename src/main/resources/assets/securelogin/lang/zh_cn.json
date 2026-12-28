@@ -75,6 +75,7 @@
   "securelogin.binding_token": "服主签发的一次性绑定凭证",
   "securelogin.binding_invalid": "请输入完整的 32 位绑定凭证。",
   "securelogin.key_unavailable": "无法在系统用户目录或启动器应用私有目录中安全读写设备密钥。请检查该目录的权限和可用空间。",
+  "securelogin.key_locked": "无法解锁设备密钥，原文件已保留。请在原电脑上使用原 Windows 用户并检查 TPM。若已换机，请移出对应的 .device 文件，重连并用密码和恢复码等重新授权。",
   "securelogin.codes_title": "保存账号恢复码",
   "securelogin.check_trusted_device": "正在验证可信设备…",
   "securelogin.codes_copied": "已复制恢复码",

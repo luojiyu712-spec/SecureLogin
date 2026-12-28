@@ -24,6 +24,8 @@ public class DeviceKeyStoreTest {
 
     private static final String SERVER = "ac".repeat(32);
     private final UUID account = UUID.randomUUID();
+    // Exercise the original cross-platform format without creating a real Windows user key.
+    private static DeviceKeyStore portable(Path path) { return new DeviceKeyStore(path, null); }
     private Path root() { return folder.getRoot().toPath().resolve("devices"); }
     private Path key() { return root().resolve(SERVER).resolve(account + ".device"); }
 
@@ -51,11 +53,11 @@ public class DeviceKeyStoreTest {
         Path first = Files.createDirectories(folder.getRoot().toPath().resolve("pack/.minecraft/versions/one"));
         Path second = Files.createDirectories(folder.getRoot().toPath().resolve("other/.minecraft/versions/two"));
         Path user = root().resolve("user-a/SecureLogin/devices");
-        var legacy = new DeviceKeyStore(Files.createDirectories(second.resolve("securelogin/devices")));
+        var legacy = portable(Files.createDirectories(second.resolve("securelogin/devices")));
         var oldKey = legacy.loadOrCreate(SERVER, account).getPublic().getEncoded();
-        var keyA = new DeviceKeyStore(DeviceStorage.outsideGame(user,first)).loadOrCreate(SERVER,account);
-        var same = new DeviceKeyStore(DeviceStorage.outsideGame(user,second)).loadOrCreate(SERVER,account);
-        var other = new DeviceKeyStore(DeviceStorage.outsideGame(root().resolve("user-b/SecureLogin/devices"),second)).loadOrCreate(SERVER,account);
+        var keyA = portable(DeviceStorage.outsideGame(user,first)).loadOrCreate(SERVER,account);
+        var same = portable(DeviceStorage.outsideGame(user,second)).loadOrCreate(SERVER,account);
+        var other = portable(DeviceStorage.outsideGame(root().resolve("user-b/SecureLogin/devices"),second)).loadOrCreate(SERVER,account);
         assertArrayEquals(keyA.getPublic().getEncoded(),same.getPublic().getEncoded());
         assertFalse(Arrays.equals(keyA.getPublic().getEncoded(),other.getPublic().getEncoded()));
         assertFalse(Arrays.equals(oldKey,other.getPublic().getEncoded()));
@@ -64,8 +66,8 @@ public class DeviceKeyStoreTest {
     }
 
     @Test public void stableAcrossRestartsAndIsolatedPerServerAndAccount() throws Exception {
-        byte[] expected = new DeviceKeyStore(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
-        var store = new DeviceKeyStore(root());
+        byte[] expected = portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
+        var store = portable(root());
         assertArrayEquals(expected, store.loadOrCreate(SERVER, account).getPublic().getEncoded());
         assertFalse(Arrays.equals(expected, store.loadOrCreate("bd".repeat(32), account).getPublic().getEncoded()));
         assertFalse(Arrays.equals(expected, store.loadOrCreate(SERVER, UUID.randomUUID()).getPublic().getEncoded()));
@@ -78,7 +80,7 @@ public class DeviceKeyStoreTest {
         try {
             Callable<byte[]> create = () -> {
                 assertTrue(start.await(10, TimeUnit.SECONDS));
-                return new DeviceKeyStore(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
+                return portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
             };
             var first = pool.submit(create);
             var second = pool.submit(create);
@@ -89,7 +91,7 @@ public class DeviceKeyStoreTest {
             assertArrayEquals(winner, second.get(15, TimeUnit.SECONDS));
             assertArrayEquals(winner, third.get(15, TimeUnit.SECONDS));
             assertArrayEquals(winner, fourth.get(15, TimeUnit.SECONDS));
-            assertArrayEquals(winner, new DeviceKeyStore(root()).loadOrCreate(SERVER, account).getPublic().getEncoded());
+            assertArrayEquals(winner, portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded());
             try (var files = Files.list(key().getParent())) {
                 assertEquals(1, files.filter(f -> f.toString().endsWith(".device")).count());
             }
@@ -99,7 +101,7 @@ public class DeviceKeyStoreTest {
     }
 
     @Test public void corruptOrMismatchedKeyIsNeverReplaced() throws Exception {
-        var store = new DeviceKeyStore(root());
+        var store = portable(root());
         store.loadOrCreate(SERVER, account);
         byte[] validFormat = Files.readAllBytes(key());
         var other = store.loadOrCreate(SERVER, UUID.randomUUID());
@@ -114,11 +116,11 @@ public class DeviceKeyStoreTest {
         assertArrayEquals(corrupt, Files.readAllBytes(key()));
     }
 
-    @Test public void copiedFileCarriesIdentityAndMissingFileCreatesANewIdentity() throws Exception {
-        var store = new DeviceKeyStore(root());
+    @Test public void portableFileCarriesIdentityAndMissingFileCreatesANewIdentity() throws Exception {
+        var store = portable(root());
         KeyPair original = store.loadOrCreate(SERVER, account);
         Path copyRoot = folder.newFolder("other-instance").toPath().resolve("devices");
-        var otherInstance = new DeviceKeyStore(copyRoot);
+        var otherInstance = portable(copyRoot);
         otherInstance.loadOrCreate(SERVER, account);
         Path clone = copyRoot.resolve(SERVER).resolve(key().getFileName());
         Files.write(clone, Files.readAllBytes(key()));
@@ -128,7 +130,7 @@ public class DeviceKeyStoreTest {
     }
 
     @Test public void installedKeyHasRestrictedAccess() throws Exception {
-        new DeviceKeyStore(root()).loadOrCreate(SERVER, account);
+        portable(root()).loadOrCreate(SERVER, account);
         for (Path path : new Path[]{root(), key().getParent(), key()}) {
             var posix = Files.getFileAttributeView(path, PosixFileAttributeView.class);
             if (posix != null) {

@@ -84,6 +84,14 @@ public final class AccountService implements AutoCloseable {
         public UUID deviceId() { return plan.deviceId(); }
         public Decision decision() { return plan.decision(); }
         public List<String> recoveryCodes() { return codes; }
+
+        // Use the state committed by finish(), including enrollments and reauthorizations.
+        long authorizedRevision() {
+            var previous = plan.previous();
+            return previous == null ? 1 : previous.revision() + (decision() == Decision.RECOVERY ? 1 : 0);
+        }
+
+        String verifiedHash() { return replacement != null ? replacement : plan.before().hash(); }
     }
 
     public static final class ResetPermit {
@@ -312,6 +320,18 @@ public final class AccountService implements AutoCloseable {
         return !closed && ticket != null && ticket.owner == this && ticket.granted && !ticket.released;
     }
 
+    /** Only a fresh login with an already trusted key may resume the same live device grant. */
+    public boolean canResumeSession(Ticket candidate, Ticket incumbent) {
+        return candidate != incumbent && locallyEligible(candidate) && locallyEligible(incumbent)
+                && !candidate.joined && incumbent.joined && candidate.decision() == Decision.TRUSTED
+                && candidate.identity.equals(incumbent.identity) && candidate.accountId.equals(incumbent.accountId)
+                && candidate.plan.before().epoch() == incumbent.plan.before().epoch()
+                && candidate.verifiedHash().equals(incumbent.verifiedHash())
+                && candidate.deviceId().equals(incumbent.deviceId())
+                && candidate.authorizedRevision() == incumbent.authorizedRevision()
+                && Arrays.equals(candidate.key, incumbent.key);
+    }
+
     public void release(Ticket ticket) {
         if (ticket == null || ticket.owner != this) return;
         ticket.released = true;
@@ -503,7 +523,7 @@ public final class AccountService implements AutoCloseable {
             if (attempt == null || !Passwords.valid(current) || (changePassword && !Passwords.valid(replacement))) {
                 verified = CompletableFuture.failedFuture(new SecurityException());
             } else {
-                String hash = ticket.replacement != null ? ticket.replacement : ticket.plan.before().hash();
+                String hash = ticket.verifiedHash();
                 verified = submit(hashing, () -> {
                     if (!live.getAsBoolean() || !Passwords.matches(current, hash)) throw new SecurityException();
                     limits.success(attempt);
