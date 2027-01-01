@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 public final class SecurityCenter {
     private static final AttributeKey<Exchange> ACTIVE = AttributeKey.valueOf("securelogin.security-center");
@@ -56,6 +57,42 @@ public final class SecurityCenter {
         if (accounts==null) return;
         accounts.manage(ticket,r,x.pending,() -> c.isConnected() && attr.get()==x && x.live()).whenComplete((result,error) ->
             server.execute(() -> {
+                if (error == null && r.action() == Action.SIGN_OUT_OTHERS)
+                    LoginService.signOutOthers(server, accounts, c, ticket, p.getGameProfile());
+                // A committed password change must close only the submitting connection, including after a respawn.
+                if (error == null && r.action().changesPassword()) {
+                    attr.compareAndSet(x, null);
+                    if (c.isConnected() && c.getPacketListener() instanceof ServerGamePacketListenerImpl play)
+                        play.disconnect(Component.translatable(r.action() == Action.PASSWORD_CLEAR_QUICK
+                                ? "securelogin.center.password_cleared" : "securelogin.center.reconnect"));
+                    return;
+                }
+                // The commit invalidated this ticket. Finish on the original connection even if
+                // the player closed the screen while the password was being checked.
+                if (r.action() == Action.ROTATE_KEY) {
+                    attr.compareAndSet(x, null);
+                    // Respawning replaces ServerPlayer, not its PLAY connection. Never redirect the
+                    // receipt (or delayed disconnect) to a different login for the same player.
+                    if (!c.isConnected() || !(c.getPacketListener() instanceof ServerGamePacketListenerImpl play)) return;
+                    if (error != null) {
+                        if (!accounts.locallyEligible(ticket)) {
+                            play.disconnect(Component.translatable("securelogin.center.reconnect"));
+                            return;
+                        }
+                        CenterProtocol.send(play.player, new View(UUID.randomUUID(), Action.ROTATE_KEY,
+                                p.getGameProfile().getName(), ticket.deviceId(), false, 0, false,
+                                java.util.List.of(r.nonce().toString()), "denied"));
+                        return;
+                    }
+                    // Allow the client time to persist the receipt. A dropped receipt is recovered
+                    // at the next login using the already durable candidate.
+                    c.channel().eventLoop().schedule(() -> server.execute(() -> {
+                        if (c.isConnected() && c.getPacketListener() instanceof ServerGamePacketListenerImpl live)
+                            live.disconnect(Component.translatable("securelogin.center.key_rotated"));
+                    }), 2, TimeUnit.SECONDS);
+                    CenterProtocol.send(play.player, result.view());
+                    return;
+                }
                 if (!c.isConnected() || attr.get()!=x || server.getPlayerList().getPlayer(p.getUUID())!=p) return;
                 if (error!=null || !x.live()) {
                     attr.compareAndSet(x,null);

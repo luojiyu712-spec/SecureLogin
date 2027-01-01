@@ -19,7 +19,9 @@ import java.util.concurrent.TimeUnit;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import net.minecraftforge.event.entity.player.PlayerNegotiationEvent;
 import net.minecraftforge.event.server.ServerAboutToStartEvent;
@@ -35,6 +37,7 @@ public final class LoginService {
         final Runtime owner;
         final ApprovalConfig config;
         final AccountService.Identity identity;
+        final LoginNotices notices = new LoginNotices();
         final String address;
         AccountService.Context context;
         volatile DeviceChallenge challenge;
@@ -79,7 +82,8 @@ public final class LoginService {
         if (!server.isDedicatedServer()) return;
         Path config = FMLPaths.CONFIGDIR.get().resolve("securelogin");
         var options=ApprovalConfig.load(config);
-        var accounts = new AccountService(config, server.getWorldPath(LevelResource.PLAYER_DATA_DIR));
+        var accounts = new AccountService(config, server.getWorldPath(LevelResource.PLAYER_DATA_DIR),
+                alert -> server.execute(() -> notifyAlert(server, alert)));
         runtime = new Runtime(server,accounts,new java.util.concurrent.atomic.AtomicReference<>(options),new OnlineRequests<>());
     }
 
@@ -454,6 +458,54 @@ public final class LoginService {
                 && s.owner.accounts.locallyEligible(s.ticket) ? s.ticket : null;
     }
 
+    /** A block invalidates the ticket before the command callback runs, so onlineTicket() is null. */
+    static boolean kickBlockedDevice(MinecraftServer server, String name, UUID device) {
+        var active = runtime;
+        if (active == null || active.server != server || !server.isSameThread()) return false;
+        var player = server.getPlayerList().getPlayerByName(name);
+        if (player == null || server.getPlayerList().getPlayer(player.getUUID()) != player) return false;
+        var c = player.connection.connection;
+        var session = c.channel().attr(SESSION).get();
+        if (session == null || session.owner != active || !session.online || !c.isConnected()
+                || !session.identity.name().equals(name) || !session.identity.uuid().equals(player.getUUID())
+                || session.identity.onlineMode() != server.usesAuthentication()) return false;
+        var ticket = session.ticket;
+        if (ticket == null || !ticket.deviceId().equals(device) || active.accounts.locallyEligible(ticket)) return false;
+        player.connection.disconnect(Component.translatableWithFallback("securelogin.admin.block_kick_reason",
+                "An administrator blocked this device."));
+        return true;
+    }
+
+    /** Cancel old LOGIN attempts as well as PLAY connections. A fresh reconnect must survive a delayed callback. */
+    static void signOutOthers(MinecraftServer server, AccountService accounts, Connection current,
+                              AccountService.Ticket keep, GameProfile profile) {
+        var active = runtime;
+        if (active == null || active.server != server || active.accounts != accounts || !server.isSameThread()) return;
+        var reason = Component.translatableWithFallback("securelogin.center.signed_out_reason",
+                "Signed out by another session of this account.");
+        for (var c : GATE.otherConnections(identity(profile), current)) {
+            var session = c.channel().attr(SESSION).get();
+            if (session == null || session.owner != active || !c.isConnected()) continue;
+            var ticket = session.ticket;
+            var context = session.context;
+            if (ticket != null) {
+                if (!keep.accountId().equals(ticket.accountId()) || ticket.epoch() >= keep.epoch()) continue;
+            } else if (context == null || !keep.accountId().equals(context.accountId())
+                    || context.epoch() >= keep.epoch()) continue;
+            var offer = session.request;
+            if (offer != null && active.requests.cancel(offer)) closeOffer(offer);
+            if (c.getPacketListener() instanceof net.minecraft.server.network.ServerGamePacketListenerImpl play) {
+                play.disconnect(reason);
+            } else {
+                releaseSession(c);
+                GATE.close(c);
+                cancelTimer(c);
+                if (c.getPacketListener() instanceof ServerLoginPacketListenerImpl login) login.disconnect(reason);
+                else c.disconnect(reason);
+            }
+        }
+    }
+
     private static boolean trusted(Connection connection) {
         Session session = connection.channel().attr(SESSION).get();
         Long start = connection.channel().attr(START).get();
@@ -485,6 +537,25 @@ public final class LoginService {
         return null;
     }
 
+    /** Change only vanilla's duplicate-login message for the exact connection we reserved. */
+    public static Component disconnectReason(Connection old, Component reason) {
+        var active = runtime;
+        if (active == null || !active.server.isSameThread() || old.channel() == null
+                || !(reason.getContents() instanceof TranslatableContents text)
+                || !"multiplayer.disconnect.duplicate_login".equals(text.getKey())) return reason;
+        var previous = old.channel().attr(SESSION).get();
+        if (previous == null || previous.owner != active || !previous.online) return reason;
+        var id = new AdmissionGate.Identity(previous.identity.name(), previous.identity.uuid());
+        for (var candidate : GATE.otherConnections(id, old)) {
+            if (!GATE.reservedFor(candidate, id)) continue;
+            var next = candidate.channel().attr(SESSION).get();
+            if (next != null && next.owner == active && next.sameDeviceTakeover && next.replacement == old)
+                return Component.translatableWithFallback("securelogin.notice.replaced",
+                        "Another login with the same trusted device key took over this session.");
+        }
+        return reason;
+    }
+
     /** Called only after vanilla has accepted this profile and sent the old player a disconnect. */
     public static void finishTakeover(Connection connection) {
         var session = connection.channel().attr(SESSION).get();
@@ -506,13 +577,56 @@ public final class LoginService {
         GATE.placed(connection);
         var s=connection.channel().attr(SESSION).get();
         if (s != null) {
+            boolean takeover = s.sameDeviceTakeover;
             s.online = true;
             s.request = null;
             s.transfer = null;
             s.replacement = null;
             s.sameDeviceTakeover = false;
-            s.owner.accounts.joined(s.ticket);
+            var ticket = s.ticket;
+            if (ticket == null) return;
+            s.owner.accounts.joined(ticket, takeover).thenAccept(count -> {
+                if (count > 0) s.owner.server.execute(() -> {
+                    var player = recipient(s, ticket.accountId());
+                    if (player != null) player.sendSystemMessage(Component.translatableWithFallback(
+                            "securelogin.notice.summary",
+                            "SecureLogin recorded %s account alerts since your last login. Check Security Center.", count));
+                });
+            });
+            if (takeover) {
+                var player = recipient(s, ticket.accountId());
+                if (player != null) player.sendSystemMessage(Component.translatableWithFallback(
+                        "securelogin.notice.takeover", "You reconnected with the same device key. The previous session ended."));
+            }
         }
+    }
+
+    // Server thread only. A password reset can invalidate a ticket before its owner disconnects.
+    private static ServerPlayer recipient(Session session, UUID accountId) {
+        if (session.owner != runtime || !session.online) return null;
+        var player = session.owner.server.getPlayerList().getPlayer(session.identity.uuid());
+        if (player == null) return null;
+        var c = player.connection.connection;
+        var ticket = session.ticket;
+        return c.isConnected() && c.channel().attr(SESSION).get() == session && SecureTransport.isProtected(c)
+                && ticket != null && accountId.equals(ticket.accountId()) ? player : null;
+    }
+
+    private static void notifyAlert(MinecraftServer server, AccountService.Alert alert) {
+        var active = runtime;
+        if (active == null || active.server != server || !server.isSameThread()) return;
+        var player = server.getPlayerList().getPlayer(alert.identity().uuid());
+        if (player == null) return;
+        var s = player.connection.connection.channel().attr(SESSION).get();
+        if (s == null || !s.identity.equals(alert.identity()) || recipient(s, alert.accountId()) != player) return;
+        String key = s.notices.next(alert.event(), System.nanoTime());
+        if (key == null) return;
+        String fallback = switch (key) {
+            case "reset" -> "Your SecureLogin password was reset. Contact an administrator if this was unexpected.";
+            case "factor" -> "A second-factor check for your account failed. Check Security Center.";
+            default -> "A sign-in attempt for your account failed. Check Security Center.";
+        };
+        player.sendSystemMessage(Component.translatableWithFallback("securelogin.notice." + key, fallback));
     }
 
     public static void stop() {

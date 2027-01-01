@@ -6,6 +6,7 @@ import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.network.Connection;
 
 final class DeviceCheckScreen extends DeviceScreen {
+    DeviceKeyStore.ChoiceRequired choice;
     DeviceCheckScreen(ConnectScreen parent, Connection connection, DeviceChallenge challenge) {
         super("securelogin.check_trusted_device", parent, connection, challenge);
     }

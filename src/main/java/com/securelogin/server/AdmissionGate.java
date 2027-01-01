@@ -143,6 +143,18 @@ public final class AdmissionGate<K> {
         leases.computeIfPresent(connection, (key, lease) -> new Lease(lease.identity(), true));
     }
 
+    /** Snapshot only. Connection checks and disconnects must run outside the gate monitor. */
+    synchronized java.util.List<K> otherConnections(Identity identity, K current) {
+        var matches = new java.util.ArrayList<K>();
+        pending.forEach((c, a) -> {
+            if (c != current && identity.equals(a.identity)) matches.add(c);
+        });
+        leases.forEach((c, l) -> {
+            if (c != current && identity.equals(l.identity)) matches.add(c);
+        });
+        return matches;
+    }
+
     public synchronized void close(K connection) {
         Attempt removed = pending.remove(connection);
         if (removed != null) removed.barrier.complete(null);

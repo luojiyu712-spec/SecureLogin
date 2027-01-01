@@ -105,16 +105,28 @@ public final class AdminScreen extends Screen {
     }
 
     private void send(Action action, int index) {
-        if (pending != null || ended()) return;
         String filter = switch (action) {
             case SEARCH -> search;
             case AUDIT -> view.query().directory() ? search : "";
             case INVITE -> invite;
             default -> "";
         };
-        pending = action;
+        send(new Request(view.nonce(),action,index,filter));
+    }
+
+    private void send(Request request) {
+        if (pending != null || ended()) return;
+        pending = request.action();
         sentAt = Util.getMillis();
-        CenterProtocol.adminRequest(connection,new Request(view.nonce(),action,index,filter));
+        CenterProtocol.adminRequest(connection,request);
+    }
+
+    private boolean supportsBlockKick() {
+        var listener = minecraft.getConnection();
+        if (listener == null || listener.getConnection() != connection) return false;
+        var root = listener.getCommands().getRoot().getChild("securelogin");
+        var admin = root == null ? null : root.getChild("admin");
+        return admin != null && admin.getChild("blockkick") != null;
     }
 
     private boolean ended() {
@@ -591,6 +603,16 @@ public final class AdminScreen extends Screen {
             text(Component.literal(fit(font,row.name(),inner-8)),left+4,y,TEXT);
             text(Component.literal(row.id().toString()),left+4,y+14,MUTED);
             y += 32;
+        }
+        if (confirm == Action.BLOCK && supportsBlockKick()) {
+            paragraph(label("confirm_block_kick"),y+3,AMBER);
+            int cell = (inner-12)/3;
+            button(CommonComponents.GUI_CANCEL,null,Style.NORMAL,left,bottom-22,cell,22,this::back);
+            button(label("block_kick"),Icon.BLOCK,Style.DANGER,left+cell+6,bottom-22,cell,22,
+                    () -> send(Request.blockAndKick(view.nonce(),selected)));
+            button(label("block_only"),Icon.CHECK,Style.NORMAL,left+2*cell+12,bottom-22,inner-2*cell-12,22,
+                    () -> send(Action.BLOCK,selected));
+            return;
         }
         paragraph(label("confirm_"+confirm.name()),y+3,AMBER);
         int half = (inner-6)/2;

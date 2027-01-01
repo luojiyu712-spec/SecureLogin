@@ -12,7 +12,14 @@ public final class AdminPanel {
         SEARCH, PREV, NEXT, SELECT, BACK, LOCK, UNLOCK, REVOKE, BLOCK,
         AUDIT, SESSIONS, INVITE, ENROLL, RECOVERY, RELOAD
     }
-    public record Request(UUID nonce, Action action, int index, String filter) {}
+    public record Request(UUID nonce, Action action, int index, String filter) {
+        // BLOCK previously sent an empty filter. The marker cannot be a player name.
+        private static final String KICK = "!kick";
+        public static Request blockAndKick(UUID nonce, int index) {
+            return new Request(nonce, Action.BLOCK, index, KICK);
+        }
+        public boolean kickAfterBlock() { return action == Action.BLOCK && KICK.equals(filter); }
+    }
     public record Row(UUID id, String name, String status) {}
     public record Query(String filter, int accountsPage, String account, int devicesPage) {
         public boolean directory() { return account.isEmpty(); }

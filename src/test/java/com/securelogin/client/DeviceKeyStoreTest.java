@@ -1,5 +1,6 @@
 package com.securelogin.client;
 
+import com.securelogin.network.DeviceChallenge;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -7,7 +8,6 @@ import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.KeyPair;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import static com.securelogin.client.DeviceProofs.active;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static org.junit.Assert.*;
 
 public class DeviceKeyStoreTest {
@@ -54,24 +56,39 @@ public class DeviceKeyStoreTest {
         Path second = Files.createDirectories(folder.getRoot().toPath().resolve("other/.minecraft/versions/two"));
         Path user = root().resolve("user-a/SecureLogin/devices");
         var legacy = portable(Files.createDirectories(second.resolve("securelogin/devices")));
-        var oldKey = legacy.loadOrCreate(SERVER, account).getPublic().getEncoded();
-        var keyA = portable(DeviceStorage.outsideGame(user,first)).loadOrCreate(SERVER,account);
-        var same = portable(DeviceStorage.outsideGame(user,second)).loadOrCreate(SERVER,account);
-        var other = portable(DeviceStorage.outsideGame(root().resolve("user-b/SecureLogin/devices"),second)).loadOrCreate(SERVER,account);
-        assertArrayEquals(keyA.getPublic().getEncoded(),same.getPublic().getEncoded());
-        assertFalse(Arrays.equals(keyA.getPublic().getEncoded(),other.getPublic().getEncoded()));
-        assertFalse(Arrays.equals(oldKey,other.getPublic().getEncoded()));
+        byte[] oldKey = active(legacy, SERVER, account).key();
+        byte[] keyA = active(portable(DeviceStorage.outsideGame(user, first)), SERVER, account).key();
+        byte[] same = active(portable(DeviceStorage.outsideGame(user, second)), SERVER, account).key();
+        var otherUser = portable(DeviceStorage.outsideGame(root().resolve("user-b/SecureLogin/devices"), second));
+        byte[] other = active(otherUser, SERVER, account).key();
+        assertArrayEquals(keyA, same);
+        assertFalse(Arrays.equals(keyA, other));
+        assertFalse(Arrays.equals(oldKey, other));
         assertThrows(IOException.class, () -> DeviceStorage.outsideGame(first.resolve("local/devices"),first));
         assertThrows(IOException.class, () -> DeviceStorage.outsideGame(first.getParent().getParent().resolve("local/devices"),first));
     }
 
     @Test public void stableAcrossRestartsAndIsolatedPerServerAndAccount() throws Exception {
-        byte[] expected = portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
+        byte[] expected = active(portable(root()), SERVER, account).key();
         var store = portable(root());
-        assertArrayEquals(expected, store.loadOrCreate(SERVER, account).getPublic().getEncoded());
-        assertFalse(Arrays.equals(expected, store.loadOrCreate("bd".repeat(32), account).getPublic().getEncoded()));
-        assertFalse(Arrays.equals(expected, store.loadOrCreate(SERVER, UUID.randomUUID()).getPublic().getEncoded()));
-        assertThrows(IOException.class, () -> store.loadOrCreate("../invalid", account));
+        assertArrayEquals(expected, active(store, SERVER, account).key());
+        assertFalse(Arrays.equals(expected, active(store, "bd".repeat(32), account).key()));
+        assertFalse(Arrays.equals(expected, active(store, SERVER, UUID.randomUUID()).key()));
+        assertThrows(IllegalArgumentException.class, () -> active(store, "../invalid", account));
+        assertThrows(IOException.class, () -> store.hasPending("../invalid", account));
+    }
+
+    @Test public void everyLoginModeSignsItsOwnChallengeWithTheSameIdentity() throws Exception {
+        var store = portable(root());
+        byte[] key = active(store, SERVER, account).key();
+        for (var mode : DeviceChallenge.Mode.values()) {
+            long expiry = System.currentTimeMillis() + 60_000;
+            var challenge = DeviceChallenge.create(SERVER, account, mode, expiry);
+            var proof = store.signLogin(challenge, DeviceKeyStore.Source.ACTIVE, null);
+            assertArrayEquals(key, proof.key());
+            assertTrue(challenge.verify(key, proof.signature()));
+            assertFalse(DeviceChallenge.create(SERVER, account, mode, expiry).verify(key, proof.signature()));
+        }
     }
 
     @Test public void concurrentCreationReturnsTheSinglePersistedWinner() throws Exception {
@@ -80,7 +97,7 @@ public class DeviceKeyStoreTest {
         try {
             Callable<byte[]> create = () -> {
                 assertTrue(start.await(10, TimeUnit.SECONDS));
-                return portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded();
+                return active(portable(root()), SERVER, account).key();
             };
             var first = pool.submit(create);
             var second = pool.submit(create);
@@ -91,7 +108,7 @@ public class DeviceKeyStoreTest {
             assertArrayEquals(winner, second.get(15, TimeUnit.SECONDS));
             assertArrayEquals(winner, third.get(15, TimeUnit.SECONDS));
             assertArrayEquals(winner, fourth.get(15, TimeUnit.SECONDS));
-            assertArrayEquals(winner, portable(root()).loadOrCreate(SERVER, account).getPublic().getEncoded());
+            assertArrayEquals(winner, active(portable(root()), SERVER, account).key());
             try (var files = Files.list(key().getParent())) {
                 assertEquals(1, files.filter(f -> f.toString().endsWith(".device")).count());
             }
@@ -102,35 +119,37 @@ public class DeviceKeyStoreTest {
 
     @Test public void corruptOrMismatchedKeyIsNeverReplaced() throws Exception {
         var store = portable(root());
-        store.loadOrCreate(SERVER, account);
-        byte[] validFormat = Files.readAllBytes(key());
-        var other = store.loadOrCreate(SERVER, UUID.randomUUID());
-        byte[] otherPublic = other.getPublic().getEncoded();
-        System.arraycopy(otherPublic, 0, validFormat, 6, otherPublic.length);
-        Files.write(key(), validFormat);
-        assertThrows(IOException.class, () -> store.loadOrCreate(SERVER, account));
-        assertArrayEquals(validFormat, Files.readAllBytes(key()));
+        active(store, SERVER, account);
+        byte[] otherPublic = active(store, SERVER, UUID.randomUUID()).key();
+        try (var file = new java.io.RandomAccessFile(key().toFile(), "rw")) {
+            file.seek(6); // Replace only the public key, keeping the private key and lengths intact.
+            file.write(otherPublic);
+        }
+        Path mismatched = Files.copy(key(), folder.newFile().toPath(), REPLACE_EXISTING);
+        assertThrows(IOException.class, () -> active(store, SERVER, account));
+        assertEquals(-1L, Files.mismatch(mismatched, key()));
         byte[] corrupt = {1, 2, 3};
         Files.write(key(), corrupt);
-        assertThrows(IOException.class, () -> store.loadOrCreate(SERVER, account));
+        assertThrows(IOException.class, () -> active(store, SERVER, account));
         assertArrayEquals(corrupt, Files.readAllBytes(key()));
     }
 
     @Test public void portableFileCarriesIdentityAndMissingFileCreatesANewIdentity() throws Exception {
         var store = portable(root());
-        KeyPair original = store.loadOrCreate(SERVER, account);
+        byte[] original = active(store, SERVER, account).key();
         Path copyRoot = folder.newFolder("other-instance").toPath().resolve("devices");
         var otherInstance = portable(copyRoot);
-        otherInstance.loadOrCreate(SERVER, account);
+        active(otherInstance, SERVER, account);
         Path clone = copyRoot.resolve(SERVER).resolve(key().getFileName());
-        Files.write(clone, Files.readAllBytes(key()));
-        assertArrayEquals(original.getPrivate().getEncoded(), otherInstance.loadOrCreate(SERVER, account).getPrivate().getEncoded());
+        Files.copy(key(), clone, REPLACE_EXISTING);
+        assertArrayEquals(original, active(otherInstance, SERVER, account).key());
+        assertEquals(-1L, Files.mismatch(key(), clone));
         Files.delete(key());
-        assertFalse(Arrays.equals(original.getPublic().getEncoded(), store.loadOrCreate(SERVER, account).getPublic().getEncoded()));
+        assertFalse(Arrays.equals(original, active(store, SERVER, account).key()));
     }
 
     @Test public void installedKeyHasRestrictedAccess() throws Exception {
-        portable(root()).loadOrCreate(SERVER, account);
+        active(portable(root()), SERVER, account);
         for (Path path : new Path[]{root(), key().getParent(), key()}) {
             var posix = Files.getFileAttributeView(path, PosixFileAttributeView.class);
             if (posix != null) {

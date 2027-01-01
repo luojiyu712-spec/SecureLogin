@@ -8,7 +8,7 @@ import net.minecraft.Util;
 
 class AuthEditBox extends EditBox {
     private static final int PADDING = 5;
-    private final Font font;
+    protected final Font font;
     private final Component hint;
     private final AuthPanel.Transition focus = new AuthPanel.Transition();
 
@@ -23,6 +23,10 @@ class AuthEditBox extends EditBox {
 
     @Override public int getInnerWidth() {
         return getWidth() - 2 * PADDING;
+    }
+
+    void renderLabel(GuiGraphics g) {
+        g.drawString(font, getMessage(), getX(), getY() - 11, AuthPanel.TEXT, false);
     }
 
     @Override public void onClick(double mouseX, double mouseY) {
@@ -55,9 +59,13 @@ class AuthEditBox extends EditBox {
         } else {
             g.pose().pushPose();
             g.pose().translate(PADDING, insetY, 0);
-            super.renderWidget(g, mx, my, delta);
+            renderValue(g, mx, my, delta);
             g.pose().popPose();
         }
         g.disableScissor();
+    }
+
+    protected void renderValue(GuiGraphics g, int mx, int my, float delta) {
+        super.renderWidget(g, mx, my, delta);
     }
 }

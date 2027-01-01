@@ -23,6 +23,14 @@ final class CredentialInput {
         return code.matches("[A-Za-z0-9_-]{22}");
     }
 
+    static boolean validOtp(String code) {
+        return code.matches("[0-9]{6}");
+    }
+
+    static boolean validFactor(String code) {
+        return validRecoveryCode(code) || validOtp(code);
+    }
+
     static boolean validCodes(List<String> codes) {
         return codes.size() == 10 && codes.stream().allMatch(CredentialInput::validRecoveryCode)
                 && new HashSet<>(codes).size() == codes.size();

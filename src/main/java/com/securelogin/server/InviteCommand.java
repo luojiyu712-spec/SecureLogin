@@ -37,7 +37,7 @@ public final class InviteCommand {
             admin.then(Commands.literal(action).then(Commands.argument("name",StringArgumentType.word())
                     .executes(ctx -> run(ctx,action))));
         }
-        for (String action : new String[]{"revoke","blockdevice"}) {
+        for (String action : new String[]{"revoke","blockdevice","blockkick"}) {
             admin.then(Commands.literal(action).then(Commands.argument("name",StringArgumentType.word())
                     .then(Commands.argument("device",UuidArgument.uuid()).executes(ctx -> run(ctx,action)))));
         }
@@ -84,6 +84,14 @@ public final class InviteCommand {
                 case "lock","unlock" -> accounts.lock(name,online,action.equals("lock"),operator).thenApply(ok -> ok ? "Account state updated" : "No matching state change");
                 case "revoke","blockdevice" -> accounts.restrictDevice(name,online,UuidArgument.getUuid(ctx,"device"),action.equals("blockdevice"),operator)
                         .thenApply(ok -> ok ? "Device status updated" : "No matching device state change");
+                case "blockkick" -> {
+                    var device = UuidArgument.getUuid(ctx,"device");
+                    yield accounts.restrictDevice(name,online,device,true,operator).thenApplyAsync(changed -> {
+                        if (!changed) return "No matching device state change";
+                        return LoginService.kickBlockedDevice(server,name,device)
+                                ? "Device blocked and disconnected" : "Device blocked. No matching online session";
+                    }, server);
+                }
                 case "enroll" -> accounts.issueEnrollmentFile(name,online,operator).thenApply(Object::toString);
                 case "recovery" -> accounts.issueRecovery(name,online,operator).thenApply(Object::toString);
                 case "invite" -> accounts.issueInviteFile(name,online,operator).thenApply(Object::toString);

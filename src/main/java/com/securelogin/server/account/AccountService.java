@@ -14,12 +14,15 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import com.securelogin.network.AdminPanel;
+import com.securelogin.network.DeviceRotation;
 
 public final class AccountService implements AutoCloseable {
     public enum Prompt { LOGIN, REGISTER, INVITE, DENIED, MIGRATE }
     public enum Decision { TRUSTED, NEW, RECOVERY }
+    public record Alert(Identity identity, UUID accountId, String event) {}
     public record Context(Prompt prompt, UUID accountId, long epoch, AccountStore.Rules rules, boolean offersPasswordless) {}
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
     private static final Pattern INVITE = Pattern.compile("[A-Za-z0-9_-]{32}");
@@ -38,7 +41,12 @@ public final class AccountService implements AutoCloseable {
         final Identity identity;
         final AccountStore.Plan plan;
         final boolean passwordlessLogin;
+        // Set by finish() on the DB worker. A stale challenge or a cancelled exchange isn't a bad factor.
+        String loginMethod;
+        boolean invalidFactor;
         private volatile boolean joined;
+        // Only the current connection follows a successful "sign out others" epoch change.
+        private volatile long epoch;
         final byte[] key;
         final String replacement;
         final byte[] inviteHash;
@@ -58,6 +66,7 @@ public final class AccountService implements AutoCloseable {
             this.accountId = accountId;
             this.ip = ip;
             this.plan = plan;
+            this.epoch = plan.before().epoch();
             this.key = key;
             this.replacement = replacement;
             this.inviteHash = inviteHash;
@@ -82,6 +91,7 @@ public final class AccountService implements AutoCloseable {
         }
         public UUID accountId() { return accountId; }
         public UUID deviceId() { return plan.deviceId(); }
+        public long epoch() { return epoch; }
         public Decision decision() { return plan.decision(); }
         public List<String> recoveryCodes() { return codes; }
 
@@ -133,6 +143,7 @@ public final class AccountService implements AutoCloseable {
                     if (hash == null || !store.replaceForgottenPassword(permit.identity, permit.before,
                             permit.context.rules(), hash, valid)) return false;
                     invalidate(permit.identity.name(), permit.identity.onlineMode(), null);
+                    notifyAlert(permit.identity, permit.before.accountId(), "PASSWORD_RESET");
                     return true;
                 }));
     }
@@ -140,6 +151,8 @@ public final class AccountService implements AutoCloseable {
     private record Verified(boolean matched, String replacement) {}
     private final ExecutorService database = pool("SecureLogin DB", 1, 100);
     private final ExecutorService hashing = pool("SecureLogin Argon2", 2, 12);
+    private final ExecutorService alerts = pool("SecureLogin alerts", 1, 100);
+    private final Consumer<Alert> listener;
     private final AttemptLimits limits = new AttemptLimits();
     private final AttemptLimits deviceProofLimits = new AttemptLimits();
     private final AttemptLimits recoveryLimits = new AttemptLimits();
@@ -152,6 +165,11 @@ public final class AccountService implements AutoCloseable {
     private boolean initialized; // Accessed only on the single DB worker.
 
     public AccountService(Path configDir, Path worldPlayerDataDir) {
+        this(configDir, worldPlayerDataDir, ignored -> {});
+    }
+
+    public AccountService(Path configDir, Path worldPlayerDataDir, Consumer<Alert> listener) {
+        this.listener = Objects.requireNonNull(listener);
         directory = configDir.toAbsolutePath().normalize();
         store = new AccountStore(directory, worldPlayerDataDir);
         database.execute(() -> {
@@ -161,6 +179,22 @@ public final class AccountService implements AutoCloseable {
                         "Account storage initialization failed ({0})", e.getClass().getSimpleName());
             }
         });
+    }
+
+    // Delivery is best effort. Never let a busy or failing listener hold up authentication.
+    private void notifyAlert(Identity id, UUID account, String event) {
+        try {
+            alerts.execute(() -> {
+                if (closed) return;
+                try { listener.accept(new Alert(id, account, event)); }
+                catch (RuntimeException | LinkageError ignored) { }
+            });
+        } catch (RejectedExecutionException ignored) { }
+    }
+
+    private void recordDenial(Identity id, UUID account, String event) throws java.sql.SQLException {
+        store.history(account, event);
+        notifyAlert(id, account, event);
     }
 
     private static ExecutorService pool(String name, int workers, int capacity) {
@@ -219,7 +253,11 @@ public final class AccountService implements AutoCloseable {
                 String newer = matches && !before.hash().startsWith(Passwords.CURRENT) ? Passwords.hash(password) : null;
                 return new Verified(matches, newer);
             }).thenCompose(proof -> {
-                if (!proof.matched()) return submit(database, () -> { if (before.accountId()!=null) store.history(before.accountId(),"CREDENTIAL_DENIED"); return null; });
+                if (!proof.matched()) return submit(database, () -> {
+                    if (before.accountId() != null && valid.getAsBoolean())
+                        recordDenial(id, before.accountId(), "CREDENTIAL_DENIED");
+                    return null;
+                });
                 return submit(database, () -> {
                     if (!valid.getAsBoolean()) return null;
                     byte[] inviteHash = needsInvite ? AccountStore.digest(invite) : null;
@@ -281,7 +319,8 @@ public final class AccountService implements AutoCloseable {
             if (!usable.getAsBoolean()) return false;
             byte[] hash = recovery ? AccountStore.digest(recoveryCode) : null;
             if (!store.finish(ticket,hash,usable,null,false,otp ? recoveryCode : null)) {
-                if(recovery) store.history(ticket.accountId(),"SECOND_FACTOR_DENIED");
+                if (recovery && ticket.invalidFactor && usable.getAsBoolean())
+                    recordDenial(ticket.identity, ticket.accountId(), "SECOND_FACTOR_DENIED");
                 return false;
             }
             if (!usable.getAsBoolean()) { release(ticket); return false; }
@@ -325,7 +364,7 @@ public final class AccountService implements AutoCloseable {
         return candidate != incumbent && locallyEligible(candidate) && locallyEligible(incumbent)
                 && !candidate.joined && incumbent.joined && candidate.decision() == Decision.TRUSTED
                 && candidate.identity.equals(incumbent.identity) && candidate.accountId.equals(incumbent.accountId)
-                && candidate.plan.before().epoch() == incumbent.plan.before().epoch()
+                && candidate.epoch() == incumbent.epoch()
                 && candidate.verifiedHash().equals(incumbent.verifiedHash())
                 && candidate.deviceId().equals(incumbent.deviceId())
                 && candidate.authorizedRevision() == incumbent.authorizedRevision()
@@ -504,20 +543,35 @@ public final class AccountService implements AutoCloseable {
     }
 
     public void joined(Ticket ticket) {
-        if (!locallyEligible(ticket)) return;
-        ticket.joined = true;
-        submit(database, () -> { store.history(ticket.accountId(), "JOINED"); return null; });
+        joined(ticket, false);
     }
+
+    /** Called at player placement. Mark the live session immediately, independent of history delivery. */
+    public CompletionStage<Integer> joined(Ticket ticket, boolean takeover) {
+        synchronized (tickets) {
+            if (!locallyEligible(ticket) || ticket.joined) return CompletableFuture.completedFuture(0);
+            ticket.joined = true;
+        }
+        return submit(database, () -> store.joined(ticket, takeover));
+    }
+
+    private record VerifiedChange(String newHash, byte[] rotatedKey) {}
 
     public CompletionStage<CenterStore.Result> manage(Ticket ticket, com.securelogin.network.Center.Request request,
             CenterStore.Pending pending, BooleanSupplier connected) {
         var action = request.action();
         BooleanSupplier live = () -> locallyEligible(ticket) && connected.getAsBoolean();
         if (!live.getAsBoolean()) return CompletableFuture.failedFuture(new SecurityException());
-        boolean changePassword = action == com.securelogin.network.Center.Action.PASSWORD;
+        boolean signOutOthers = action == com.securelogin.network.Center.Action.SIGN_OUT_OTHERS;
+        boolean rotate = action == com.securelogin.network.Center.Action.ROTATE_KEY;
+        boolean clearQuick = action == com.securelogin.network.Center.Action.PASSWORD_CLEAR_QUICK;
+        if ((signOutOthers || rotate || clearQuick) && (!ticket.joined || !ticket.deviceId().equals(request.target())
+                || request.page() != 0 || (signOutOthers && !request.value().isEmpty())))
+            return CompletableFuture.failedFuture(new SecurityException());
+        boolean changePassword = action.changesPassword();
         char[] current = request.password().toCharArray();
         char[] replacement = changePassword ? request.value().toCharArray() : new char[0];
-        CompletableFuture<String> verified;
+        CompletableFuture<VerifiedChange> verified;
         if (action.needsPassword()) {
             var attempt = limits.reserve(ticket.identity.domain() + "/" + ticket.identity.key(), ticket.ip, System.nanoTime());
             if (attempt == null || !Passwords.valid(current) || (changePassword && !Passwords.valid(replacement))) {
@@ -526,21 +580,28 @@ public final class AccountService implements AutoCloseable {
                 String hash = ticket.verifiedHash();
                 verified = submit(hashing, () -> {
                     if (!live.getAsBoolean() || !Passwords.matches(current, hash)) throw new SecurityException();
+                    byte[] rotatedKey = rotate ? DeviceRotation.verify(request.nonce(), ticket.accountId(),
+                            ticket.deviceId(), request.value()) : null;
+                    if (rotate && (rotatedKey == null || Arrays.equals(rotatedKey, ticket.key))) throw new SecurityException();
                     limits.success(attempt);
-                    return changePassword ? Passwords.hash(replacement) : null;
+                    return new VerifiedChange(changePassword ? Passwords.hash(replacement) : null, rotatedKey);
                 });
             }
-        } else verified = CompletableFuture.completedFuture(null);
+        } else verified = CompletableFuture.completedFuture(new VerifiedChange(null, null));
 
         return verified.whenComplete((value,error) -> {
             Arrays.fill(current, (char)0); Arrays.fill(replacement,(char)0);
-        }).thenCompose(newHash -> submit(database, () -> new CenterStore(store).perform(ticket,request,pending,newHash,live,() -> {
+        }).thenCompose(change -> submit(database, () -> new CenterStore(store).perform(ticket,request,pending,
+                change.newHash(),change.rotatedKey(),live,() -> {
             boolean revoke = action == com.securelogin.network.Center.Action.REVOKE || action == com.securelogin.network.Center.Action.DELETE_DEVICE;
             boolean disable = action == com.securelogin.network.Center.Action.REQUIRE_PASSWORD;
-            if (changePassword || revoke || disable) {
+            boolean deviceOnly = revoke || disable || rotate;
+            if (signOutOthers || changePassword || deviceOnly) {
                 synchronized (tickets) {
+                    if (signOutOthers) ticket.epoch++;
                     tickets.keySet().removeIf(t -> {
-                        if (!t.accountId.equals(ticket.accountId) || ((revoke || disable) && !t.deviceId().equals(request.target()))) return false;
+                        if (signOutOthers && t == ticket) return false;
+                        if (!t.accountId.equals(ticket.accountId) || (deviceOnly && !t.deviceId().equals(request.target()))) return false;
                         if (disable && (!t.passwordlessLogin || t.joined)) return false;
                         t.released = true;
                         t.codes = List.of();
@@ -590,5 +651,6 @@ public final class AccountService implements AutoCloseable {
         // Drain queued futures so their password-clearing completion handlers always run.
         hashing.shutdown();
         database.shutdown();
+        alerts.shutdownNow();
     }
 }

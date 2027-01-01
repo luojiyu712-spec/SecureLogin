@@ -23,6 +23,33 @@ public class AdminPacketsTest {
         }
     }
 
+    @Test public void kickRequiresExplicitBlockOptionAndPreservesTheOriginalPacketLayout() {
+        UUID nonce = UUID.randomUUID();
+        var request = Request.blockAndKick(nonce,2);
+        var buf = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            // 1.0.19 sends an empty filter with the BLOCK action.
+            buf.writeUUID(nonce); buf.writeVarInt(8); buf.writeInt(2); buf.writeUtf("",16);
+            var old = AdminPackets.readRequest(buf);
+            assertEquals(Action.BLOCK,old.action());
+            assertFalse(old.kickAfterBlock());
+            buf.clear();
+            AdminPackets.writeRequest(request,buf);
+            var decoded = AdminPackets.readRequest(buf);
+            assertEquals(request,decoded);
+            assertTrue(decoded.kickAfterBlock());
+            assertFalse(new Request(nonce,Action.BLOCK,2,"kick").kickAfterBlock());
+            assertFalse(new Request(nonce,Action.REVOKE,2,decoded.filter()).kickAfterBlock());
+            assertFalse(new Request(nonce,Action.SEARCH,2,decoded.filter()).kickAfterBlock());
+            buf.clear();
+            AdminPackets.writeRequest(request,buf);
+            buf.writeByte(1);
+            assertThrows(IllegalArgumentException.class,() -> AdminPackets.readRequest(buf));
+        } finally {
+            buf.release();
+        }
+    }
+
     @Test public void profilesAndReportsKeepTheirContext() {
         var profile = new Profile(UUID.randomUUID(),UUID.randomUUID(),true,"ACTIVE",2,true);
         var page = new Page(profile,List.of(new Row(UUID.randomUUID(),"工作站","TRUSTED")),true);

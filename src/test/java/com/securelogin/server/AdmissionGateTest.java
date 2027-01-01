@@ -36,6 +36,25 @@ public class AdmissionGateTest {
         assertFalse(gate.admit("new", player, false, 1));
     }
 
+    @Test public void signOutSnapshotExcludesCurrentConnectionAndOtherProfiles() {
+        verify("owner", player);
+        assertTrue(gate.admit("owner", player, false, 3));
+        gate.placed("owner");
+        verify("reserved", player);
+        assertTrue(gate.admit("reserved", player, false, 4, "owner"));
+        assertNotNull(gate.open("prompt", player, "local", 5, 5));
+        assertNotNull(gate.open("sameName", identity(player.name()), "local", 5, 5));
+        assertNotNull(gate.open("sameId", new AdmissionGate.Identity("Other",player.uuid()), "local", 5, 5));
+        var others = gate.otherConnections(player, "owner");
+        assertEquals(java.util.Set.of("prompt", "reserved"), java.util.Set.copyOf(others));
+        others.forEach(gate::close);
+        assertTrue(gate.otherConnections(player, "owner").isEmpty());
+        assertTrue(gate.waiting("sameName"));
+        assertTrue(gate.waiting("sameId"));
+        verify("fresh", player);
+        assertTrue(gate.admit("fresh", player, false, 8, "owner"));
+    }
+
     @Test public void completedForgeBarrierAloneCannotAuthorize() {
         var barrier = gate.open("a", player, "local", 0, 0);
         barrier.completeExceptionally(new IllegalStateException("other negotiation work failed"));

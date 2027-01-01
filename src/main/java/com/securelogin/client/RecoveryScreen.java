@@ -13,6 +13,7 @@ final class RecoveryScreen extends DeviceScreen {
     private SecretEditBox code;
     private Button submit;
     private String errorKey;
+    private final CredentialCorrection correction = new CredentialCorrection(key -> errorKey = key);
     private boolean submitted;
     private boolean sent;
 
@@ -25,7 +26,7 @@ final class RecoveryScreen extends DeviceScreen {
     @Override protected void init() {
         layout(title, 322, 202);
         var previous = code;
-        code = new SecretEditBox(font, left, top + 73, inner, Component.translatable("securelogin.recovery_code"), "factor", key -> errorKey = key);
+        code = new SecretEditBox(font, left, top + 73, inner, Component.translatable("securelogin.recovery_code"), "factor", correction);
         if (previous != null) code.takeValueFrom(previous);
         code.setEditable(!submitted);
         addRenderableWidget(code);
@@ -42,14 +43,14 @@ final class RecoveryScreen extends DeviceScreen {
             fail("securelogin.tls_required");
             return;
         }
-        if (code.rejectedInput() || !(CredentialInput.validRecoveryCode(code.getValue()) || code.getValue().matches("[0-9]{6}"))) {
-            errorKey = "securelogin.recovery_invalid";
+        if (code.rejectedInput() || !CredentialInput.validFactor(code.getValue())) {
+            rejectInput(correction, "securelogin.recovery_invalid", code);
             return;
         }
+        correction.clear();
         submitted = true;
         code.setEditable(false);
         submit.active = false;
-        errorKey = null;
     }
 
     void answer(NetworkEvent.Context ctx, UUID query) {

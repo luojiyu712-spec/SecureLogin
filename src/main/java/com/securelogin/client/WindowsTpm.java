@@ -10,6 +10,9 @@ import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.ptr.PointerByReference;
 import com.sun.jna.win32.StdCallLibrary;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Map;
 
 /** A per-user RSA wrapping key held by the Windows TPM provider. */
@@ -32,6 +35,36 @@ final class WindowsTpm implements WindowsDeviceProtection.HardwareKey {
     WindowsTpm(String keyName) {
         if (keyName.isBlank() || keyName.indexOf(0) >= 0) throw new IllegalArgumentException("Invalid key name");
         this.keyName = keyName;
+    }
+
+    /** Optional local diagnostic. A null key name asks CNG for an ephemeral key.
+     * Never reuse the RSA wrapping key, persist a name, or fall back to software. */
+    static void checkSigning() throws IOException, GeneralSecurityException {
+        byte[] challenge = new byte[32];
+        new SecureRandom().nextBytes(challenge);
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(challenge);
+        try (Handle provider = provider()) {
+            var ref = new PointerByReference();
+            check(Cng.API.NCryptCreatePersistedKey(provider.value, ref, new WString("ECDSA_P256"), null, 0, 0),
+                    "create signing test key");
+            try (Handle key = new Handle(ref.getValue())) {
+                check(Cng.API.NCryptFinalizeKey(key.value, NCRYPT_SILENT_FLAG), "finalize signing test key");
+                // The platform provider can report Length=0 on an unnamed ECC key.
+                // Check the curve and coordinate size on its exported public blob below.
+                if (property(key.value, "Export Policy") != 0)
+                    throw new IOException("Unexpected signing test key policy");
+                byte[] publicBlob = new byte[72];
+                var length = new IntByReference();
+                check(Cng.API.NCryptExportKey(key.value, null, new WString("ECCPUBLICBLOB"), null,
+                        publicBlob, publicBlob.length, length, NCRYPT_SILENT_FLAG), "export test public key");
+                if (length.getValue() != publicBlob.length) throw new IOException("Unexpected test public key length");
+                byte[] signature = new byte[64];
+                check(Cng.API.NCryptSignHash(key.value, null, digest, digest.length, signature,
+                        signature.length, length, NCRYPT_SILENT_FLAG), "test signature");
+                if (length.getValue() != signature.length || !TpmSignatureCheck.verify(publicBlob, challenge, signature))
+                    throw new GeneralSecurityException("TPM test signature did not verify");
+            }
+        }
     }
 
     @Override public byte[] wrap(byte[] secret) throws IOException {
@@ -104,10 +137,19 @@ final class WindowsTpm implements WindowsDeviceProtection.HardwareKey {
         }
     }
 
-    private static synchronized Handle key(Pointer provider, WString name, boolean create) throws IOException {
+    private static Handle key(Pointer provider, WString name, boolean create) throws IOException {
+        if (create) return openOrCreate(provider, name);
+        // Each reader owns its provider and key handles. A read-only inspection
+        // must not hold the creation monitor while waiting on the native provider.
+        var ref = new PointerByReference();
+        check(Cng.API.NCryptOpenKey(provider, ref, name, 0, NCRYPT_SILENT_FLAG), "open key");
+        return new Handle(ref.getValue());
+    }
+
+    private static synchronized Handle openOrCreate(Pointer provider, WString name) throws IOException {
         var ref = new PointerByReference();
         int result = Cng.API.NCryptOpenKey(provider, ref, name, 0, NCRYPT_SILENT_FLAG);
-        if (!create || result != NTE_BAD_KEYSET) {
+        if (result != NTE_BAD_KEYSET) {
             check(result, "open key");
             return new Handle(ref.getValue());
         }
@@ -170,6 +212,10 @@ final class WindowsTpm implements WindowsDeviceProtection.HardwareKey {
         int NCryptSetProperty(Pointer handle, WString name, IntByReference value, int size, int flags);
         int NCryptGetProperty(Pointer handle, WString name, IntByReference value, int size, IntByReference result, int flags);
         int NCryptFinalizeKey(Pointer key, int flags);
+        int NCryptExportKey(Pointer key, Pointer exportKey, WString type, Pointer params,
+                           byte[] output, int capacity, IntByReference size, int flags);
+        int NCryptSignHash(Pointer key, Pointer padding, byte[] hash, int length,
+                          byte[] signature, int capacity, IntByReference size, int flags);
         int NCryptEncrypt(Pointer key, Pointer input, int length, Oaep padding, Pointer output, int capacity, IntByReference size, int flags);
         int NCryptDecrypt(Pointer key, Pointer input, int length, Oaep padding, Pointer output, int capacity, IntByReference size, int flags);
         int NCryptFreeObject(Pointer handle);

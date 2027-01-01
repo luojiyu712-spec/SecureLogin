@@ -121,6 +121,13 @@ final class AccountStore {
                     sql.executeUpdate("ALTER TABLE admin_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'CONSOLE'");
                     sql.execute("PRAGMA user_version=9");
                 } else if (version != 9) throw new SQLException("Unsupported SecureLogin schema version");
+                // Additive to v9. Older servers can keep writing and pruning login_history unchanged.
+                sql.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS login_device_details(
+                            history_id INTEGER PRIMARY KEY REFERENCES login_history(id) ON DELETE CASCADE,
+                            device_id TEXT NOT NULL, device_name TEXT NOT NULL, method TEXT NOT NULL,
+                            takeover INTEGER NOT NULL CHECK(takeover IN (0,1)))
+                        """);
                 AdminStore.purge(db,policy);
                 try (var rows=sql.executeQuery("SELECT account_id,secret FROM account_totp LIMIT 1")) {
                     boolean enrolled = rows.next();
@@ -334,6 +341,23 @@ final class AccountStore {
         }
     }
 
+    /** Invalidate outstanding challenges without changing device trust or other accounts. */
+    static void advanceEpoch(Connection db, String account) throws SQLException {
+        try (var epoch = db.prepareStatement("INSERT INTO account_controls(account_id,epoch) VALUES(?,1) ON CONFLICT(account_id) DO UPDATE SET epoch=epoch+1")) {
+            epoch.setString(1, account);
+            epoch.executeUpdate();
+        }
+    }
+
+    static void clearPasswordless(Connection db, String account, UUID keepDevice) throws SQLException {
+        String sql = "UPDATE trusted_devices SET passwordless=0 WHERE account_id=? AND passwordless=1";
+        try (var edit = db.prepareStatement(keepDevice == null ? sql : sql + " AND device_id<>?")) {
+            edit.setString(1, account);
+            if (keepDevice != null) edit.setString(2, keepDevice.toString());
+            edit.executeUpdate();
+        }
+    }
+
     boolean replaceForgottenPassword(AccountService.Identity id, Snapshot before, Rules rules, String hash,
                                       BooleanSupplier valid) throws SQLException {
         try (var db = connect()) {
@@ -341,14 +365,13 @@ final class AccountStore {
             if (!valid.getAsBoolean() || !before.equals(inspect(db, id, rules))) return false;
             String account = before.accountId().toString();
             try (var update = db.prepareStatement("UPDATE accounts SET password_hash=?, updated_at=? WHERE account_id=?");
-                 var epoch = db.prepareStatement("INSERT INTO account_controls(account_id,epoch) VALUES(?,1) ON CONFLICT(account_id) DO UPDATE SET epoch=epoch+1");
-                 var clear = db.prepareStatement("DELETE FROM admin_recovery WHERE account_id=?");
-                 var log = db.prepareStatement("INSERT INTO login_history(account_id,event,at) VALUES(?,'PASSWORD_RESET',?)")) {
+                 var clear = db.prepareStatement("DELETE FROM admin_recovery WHERE account_id=?")) {
                 update.setString(1, hash); update.setLong(2, System.currentTimeMillis()); update.setString(3, account);
                 if (update.executeUpdate() != 1) return false;
-                epoch.setString(1, account); epoch.executeUpdate();
+                advanceEpoch(db, account);
+                clearPasswordless(db, account, null);
                 clear.setString(1, account); clear.executeUpdate();
-                log.setString(1, account); log.setLong(2, System.currentTimeMillis()); log.executeUpdate();
+                appendHistory(db, account, "PASSWORD_RESET");
             }
             if (!valid.getAsBoolean()) return false;
             db.commit();
@@ -394,11 +417,12 @@ final class AccountStore {
                 }
                 boolean adminRecovery=false;
                 if (otp != null) {
-                    if (p.decision()!=AccountService.Decision.RECOVERY || !consumeTotp(db,account,otp)) { db.rollback(); return false; }
+                    if (p.decision()!=AccountService.Decision.RECOVERY) { db.rollback(); return false; }
+                    if (!consumeTotp(db,account,otp)) { t.invalidFactor = true; db.rollback(); return false; }
                 } else if (p.decision() == AccountService.Decision.RECOVERY && issuer == null) {
                     if (!consumeRecoveryCode(db, account, recovery)) {
                         adminRecovery = AdminStore.consume(db, account, recovery);
-                        if (!adminRecovery) { db.rollback(); return false; }
+                        if (!adminRecovery) { t.invalidFactor = true; db.rollback(); return false; }
                     }
                 } else if (p.decision() == AccountService.Decision.NEW) {
                     try (var add = db.prepareStatement("INSERT INTO recovery_codes VALUES(?,?,?,NULL)")) {
@@ -444,6 +468,7 @@ final class AccountStore {
                 audit(db, account, p.deviceId(), method, now,issuer==null ? "LOGIN_DEVICE" : "PLAYER_DEVICE",actor.toString());
                 if (!valid.getAsBoolean()) { db.rollback(); return false; }
                 db.commit();
+                if (!block) t.loginMethod = method;
                 return true;
             } catch (Exception e) { db.rollback(); throw e; }
         }
@@ -465,16 +490,67 @@ final class AccountStore {
             }
         }
     }
-    void history(UUID account,String event) throws SQLException {
-        try(var db=connect()) {
-            db.setAutoCommit(false);
-            try(var insert=db.prepareStatement("INSERT INTO login_history(account_id,event,at) VALUES(?,?,?)");
-                var trim=db.prepareStatement("DELETE FROM login_history WHERE account_id=? AND id < (SELECT id FROM login_history WHERE account_id=? ORDER BY id DESC LIMIT 1 OFFSET 199)")) {
-                insert.setString(1,account.toString()); insert.setString(2,event); insert.setLong(3,System.currentTimeMillis()); insert.executeUpdate();
-                trim.setString(1,account.toString()); trim.setString(2,account.toString()); trim.executeUpdate(); db.commit();
-            }
+
+    private static void appendHistory(Connection db, String account, String event) throws SQLException {
+        try (var insert = db.prepareStatement("INSERT INTO login_history(account_id,event,at) VALUES(?,?,?)");
+             var trim = db.prepareStatement("""
+                     DELETE FROM login_history WHERE account_id=? AND id <
+                       (SELECT id FROM login_history WHERE account_id=? ORDER BY id DESC LIMIT 1 OFFSET 199)
+                     """)) {
+            insert.setString(1, account);
+            insert.setString(2, event);
+            insert.setLong(3, System.currentTimeMillis());
+            if (insert.executeUpdate() != 1) throw new SQLException("Login history write failed");
+            trim.setString(1, account);
+            trim.setString(2, account);
+            trim.executeUpdate();
         }
     }
+
+    void history(UUID account, String event) throws SQLException {
+        try (var db = connect()) {
+            db.setAutoCommit(false);
+            appendHistory(db, account.toString(), event);
+            db.commit();
+        }
+    }
+
+    int joined(AccountService.Ticket ticket, boolean takeover) throws SQLException {
+        String account = ticket.accountId().toString();
+        String device = ticket.deviceId().toString();
+        try (var db = connect()) {
+            db.setAutoCommit(false);
+            // Use insertion order so events in the same millisecond aren't counted twice or skipped.
+            int alerts;
+            try (var count = db.prepareStatement("""
+                    SELECT count(*) FROM login_history WHERE account_id=?
+                      AND id > COALESCE((SELECT MAX(id) FROM login_history WHERE account_id=? AND event='JOINED'),0)
+                      AND event IN ('CREDENTIAL_DENIED','SECOND_FACTOR_DENIED','PASSWORD_RESET')
+                    """)) {
+                count.setString(1, account);
+                count.setString(2, account);
+                try (var row = count.executeQuery()) { row.next(); alerts = row.getInt(1); }
+            }
+            appendHistory(db, account, "JOINED");
+            // Snapshot the display name, so renaming or deleting a trusted device won't rewrite history.
+            try (var detail = db.prepareStatement("""
+                    INSERT INTO login_device_details(history_id,device_id,device_name,method,takeover)
+                    VALUES(last_insert_rowid(),?,
+                           COALESCE((SELECT device_name FROM trusted_devices WHERE account_id=? AND device_id=?),'Device'),
+                           ?,?)
+                    """)) {
+                detail.setString(1, device);
+                detail.setString(2, account);
+                detail.setString(3, device);
+                detail.setString(4, ticket.loginMethod);
+                detail.setBoolean(5, takeover);
+                if (detail.executeUpdate() != 1) throw new SQLException("Login device history write failed");
+            }
+            db.commit();
+            return alerts;
+        }
+    }
+
     boolean eligible(AccountService.Ticket t) throws SQLException {
         try (var db = connect()) { return eligible(db,t); }
     }
@@ -489,7 +565,7 @@ final class AccountStore {
               """)) {
             q.setString(1, t.accountId().toString()); q.setString(2, t.identity.domain()); q.setString(3, t.identity.name());
             q.setString(4, t.identity.key()); q.setString(5, t.identity.uuid().toString()); q.setString(6, t.verifiedHash());
-            q.setString(7, t.deviceId().toString()); q.setBytes(8, t.key); q.setLong(9, t.authorizedRevision()); q.setLong(10,t.plan.before().epoch());
+            q.setString(7, t.deviceId().toString()); q.setBytes(8, t.key); q.setLong(9, t.authorizedRevision()); q.setLong(10,t.epoch());
             try (var row = q.executeQuery()) { return row.next(); }
         }
     }

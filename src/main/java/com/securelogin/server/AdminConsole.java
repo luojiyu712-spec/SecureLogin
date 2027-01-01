@@ -40,7 +40,7 @@ public final class AdminConsole {
         }
         var opening = new Exchange(null);
         connection.channel().attr(ACTIVE).set(opening);
-        load(p, opening, HOME, Action.SEARCH, null);
+        load(p, opening, HOME, Action.SEARCH, null, false);
         return 1;
     }
 
@@ -83,10 +83,11 @@ public final class AdminConsole {
             }
             case REVOKE, BLOCK -> {
                 if (q.directory() || row == null || row.status().equals("BLOCKED")
+                        || (!r.filter().isEmpty() && !r.kickAfterBlock())
                         || (r.action() == Action.REVOKE && row.status().equals("REVOKED"))) { fail(p,x); return; }
             }
         }
-        load(p,x,q,r.action(),row == null ? null : row.id());
+        load(p,x,q,r.action(),row == null ? null : row.id(),r.kickAfterBlock());
     }
 
     private static void runTool(ServerPlayer player, AccountService.Ticket ticket, Exchange exchange, Request request) {
@@ -145,7 +146,7 @@ public final class AdminConsole {
         CenterProtocol.adminView(player,view);
     }
 
-    private static void load(ServerPlayer p, Exchange x, Query query, Action action, UUID device) {
+    private static void load(ServerPlayer p, Exchange x, Query query, Action action, UUID device, boolean kick) {
         var server = p.getServer();
         var c = p.connection.connection;
         var attr = c.channel().attr(ACTIVE);
@@ -154,15 +155,22 @@ public final class AdminConsole {
         if (accounts == null || ticket == null) { fail(p,x); return; }
         accounts.adminPanel(ticket,query,action,device,() -> c.isConnected() && attr.get()==x && x.live())
                 .whenComplete((result,error) -> server.execute(() -> {
+                    // A committed block is independent of the operator keeping the panel open.
+                    boolean saved = error == null && result.notice().equals("saved");
+                    String notice = error == null ? result.notice() : "";
+                    if (saved && kick && action == Action.BLOCK) {
+                        notice = LoginService.kickBlockedDevice(server,query.account(),device)
+                                ? "blocked_kicked" : "blocked_offline";
+                    }
                     if (attr.get()!=x || !c.isConnected()) return;
-                    if (error==null && result.notice().equals("saved") && !accounts.locallyEligible(ticket)) {
+                    if (saved && !accounts.locallyEligible(ticket)) {
                         attr.set(null);
                         CenterProtocol.adminView(p,new View(UUID.randomUUID(),x.view.nonce(),HOME,
                                 Page.EMPTY,"session_ended",null));
                         return;
                     }
                     if (error!=null || operatorTicket(p) != ticket || !x.live()) { fail(p,x); return; }
-                    reply(p,x,query,result.page(),result.notice(),null);
+                    reply(p,x,query,result.page(),notice,null);
                 }));
     }
 

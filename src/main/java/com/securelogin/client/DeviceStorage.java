@@ -3,6 +3,7 @@ package com.securelogin.client;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
@@ -17,11 +18,14 @@ final class DeviceStorage {
         var env = System.getenv();
         String os = System.getProperty("os.name", "");
         String home = System.getProperty("user.home", "");
-        boolean android = System.getProperty("os.version", "").toLowerCase(Locale.ROOT).contains("android")
+        Path base = android(os, env) ? androidBase(home, env) : desktopBase(os, home, env);
+        return outsideGame(base.resolve("SecureLogin").resolve("devices"), game);
+    }
+
+    static boolean android(String os, Map<String,String> env) {
+        return System.getProperty("os.version", "").toLowerCase(Locale.ROOT).contains("android")
                 || System.getProperty("java.runtime.name", "").contains("Android")
                 || (os.equalsIgnoreCase("Linux") && (env.containsKey("ANDROID_ROOT") || Files.exists(Path.of("/system/bin/app_process"))));
-        Path base = android ? androidBase(home, env) : desktopBase(os, home, env);
-        return outsideGame(base.resolve("SecureLogin").resolve("devices"), game);
     }
 
     static Path desktopBase(String os, String home, Map<String,String> env) throws IOException {
@@ -58,14 +62,27 @@ final class DeviceStorage {
     private static Path androidBase(String home, Map<String,String> env) throws IOException {
         // FCL embeds OpenJDK; Android framework classes need not be on the game's classpath.
         for (String hint : new String[]{System.getProperty("java.home"), System.getProperty("java.io.tmpdir"),
-                env.get("JAVA_HOME"), env.get("TMPDIR"), env.get("HOME"), home, "/data/data/com.tungsten.fcl"}) {
+                env.get("JAVA_HOME"), env.get("TMPDIR"), env.get("HOME"), home, "/data/data/com.tungsten.fcl",
+                env.get("MOD_ANDROID_RUNTIME")}) {
             String app = androidSandbox(hint);
             if (app == null) continue;
             Path sandbox = Path.of(app);
             if (Files.isDirectory(sandbox.resolve("files")) && Files.isWritable(sandbox))
-                return sandbox.resolve("no_backup");
+                return privateAndroidBase(sandbox);
         }
         throw new IOException("Cannot locate a writable Android app-private data directory");
+    }
+
+    static Path privateAndroidBase(Path sandbox) throws IOException {
+        // /data/data itself may be an Android alias. Never follow links below the app root.
+        Path root = sandbox.toRealPath();
+        if (Files.isSymbolicLink(sandbox)) throw new IOException("Invalid Android app directory");
+        Path base = root.resolve("no_backup");
+        for (Path path : new Path[]{base, base.resolve("SecureLogin"), base.resolve("SecureLogin/devices")}) {
+            if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Invalid Android private directory");
+        }
+        return base;
     }
 
     static Path outsideGame(Path target, Path game) throws IOException {

@@ -23,9 +23,13 @@ abstract class DeviceScreen extends PlayerScreen {
     }
 
     static boolean matchesPeer(Connection connection, DeviceChallenge challenge) {
+        return matchesPeer(connection, challenge.serverFingerprint());
+    }
+
+    static boolean matchesPeer(Connection connection, String fingerprint) {
         if (!connection.isConnected() || !SecureTransport.isProtected(connection)) return false;
         try {
-            return challenge.serverFingerprint().equals(SecureTransport.serverFingerprint(connection));
+            return fingerprint.equals(SecureTransport.serverFingerprint(connection));
         } catch (IllegalStateException lostTransport) {
             return false;
         }

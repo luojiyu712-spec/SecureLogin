@@ -3,6 +3,7 @@ package com.securelogin.client;
 import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
@@ -15,11 +16,64 @@ abstract class PlayerScreen extends Screen {
     private static final ResourceLocation LAKE = ResourceLocation.fromNamespaceAndPath("securelogin", "textures/gui/lake.png");
     private long opened;
     private Component heading;
+    private boolean handlingClick;
+    private EditBox focusAfterClick;
     private int frameX, frameY, frameWidth, frameHeight;
+    private double renderedRise;
     protected int left, top, inner, bottom;
 
     PlayerScreen(Component title) {
         super(title);
+    }
+
+    protected final void rejectInput(CredentialCorrection correction, String error, EditBox field) {
+        correction.report(error, field instanceof SecretEditBox secret ? secret.hintKey() : null);
+        focusField(field);
+    }
+
+    private void focusField(EditBox field) {
+        if (field == null || !field.active || !field.visible || minecraft.screen != this
+                || !children().contains(field)) return;
+        if (handlingClick) {
+            // The screen gives focus to the clicked button after its callback returns.
+            focusAfterClick = field;
+            return;
+        }
+        for (var child : children()) {
+            if (child instanceof SecretEditBox secret) secret.conceal();
+        }
+        setDragging(false);
+        setFocused(field);
+    }
+
+    @Override public boolean keyPressed(int key, int scanCode, int modifiers) {
+        if (minecraft.screen == this && getFocused() instanceof SecretEditBox field && field.canConsumeInput()
+                && children().contains(field) && field.selectWarningByKey(key, modifiers)) {
+            focusField(field);
+            return true;
+        }
+        return super.keyPressed(key, scanCode, modifiers);
+    }
+
+    @Override public boolean mouseClicked(double mx, double my, int button) {
+        if (button == 0 && minecraft.screen == this) {
+            for (var child : children()) {
+                if (child instanceof SecretEditBox field && field.warningAt(mx, my - renderedRise)
+                        && field.selectWarning()) {
+                    focusField(field);
+                    return true;
+                }
+            }
+        }
+        handlingClick = true;
+        try {
+            return super.mouseClicked(mx, my, button);
+        } finally {
+            handlingClick = false;
+            EditBox field = focusAfterClick;
+            focusAfterClick = null;
+            if (field != null) focusField(field);
+        }
     }
 
     protected final void layout(Component caption, int preferredWidth, int preferredHeight) {
@@ -94,6 +148,7 @@ abstract class PlayerScreen extends Screen {
         backdrop(g);
         double scale = minecraft.getWindow().getGuiScale();
         double rise = Math.round(5 * scale * (1 - ease(opened, 190))) / scale;
+        renderedRise = rise;
         int localY = my - (int)Math.round(rise);
         g.pose().pushPose();
         g.pose().translate(0, rise, 0);
@@ -111,8 +166,9 @@ abstract class PlayerScreen extends Screen {
         g.drawString(font, heading, x, y, TEXT);
         renderContent(g, mx, localY);
         for (var child : children()) {
-            if (child instanceof AuthEditBox field) {
-                g.drawString(font, field.getMessage(), field.getX(), field.getY() - 11, TEXT, false);
+            if (child instanceof AuthEditBox field) field.renderLabel(g);
+            if (child instanceof SecretEditBox field && field.warningAt(mx, my - rise)) {
+                setTooltipForNextRenderPass(field.warningHint());
             }
         }
         super.render(g, mx, localY, delta);

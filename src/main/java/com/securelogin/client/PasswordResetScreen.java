@@ -16,6 +16,7 @@ final class PasswordResetScreen extends DeviceScreen {
     private SecretEditBox entry, confirmation;
     private Button submit;
     private String error;
+    private final CredentialCorrection correction = new CredentialCorrection(key -> error = key);
 
     PasswordResetScreen(DeviceScreen previous, boolean settingPassword) {
         super(settingPassword ? "securelogin.reset_new" : "securelogin.forgot",
@@ -41,7 +42,7 @@ final class PasswordResetScreen extends DeviceScreen {
     }
 
     private SecretEditBox field(String label, String hint, int y, SecretEditBox previous) {
-        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, key -> error = key);
+        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, correction);
         if (previous != null) box.takeValueFrom(previous);
         box.setEditable(!submitted);
         addRenderableWidget(box.visibilityButton());
@@ -51,13 +52,22 @@ final class PasswordResetScreen extends DeviceScreen {
     private void submit() {
         if (submitted || !canSubmit()) return;
         String value = entry.getValue();
-        error = null;
-        if (entry.rejectedInput() || (confirmation != null && confirmation.rejectedInput()))
-            error = "securelogin.input_rejected";
-        else if (settingPassword) error = CredentialInput.error(value, confirmation.getValue(), "", false, false);
-        else if (!CredentialInput.validRecoveryCode(value) && !value.matches("[0-9]{6}"))
-            error = "securelogin.recovery_invalid";
-        if (error != null) return;
+        var rejected = SecretEditBox.firstRejected(entry, confirmation);
+        if (rejected != null) {
+            rejectInput(correction, "securelogin.input_rejected", rejected);
+            return;
+        }
+        if (settingPassword) {
+            String invalid = CredentialInput.error(value, confirmation.getValue(), "", false, false);
+            if (invalid != null) {
+                rejectInput(correction, invalid, CredentialFocus.target(invalid, entry, confirmation, null));
+                return;
+            }
+        } else if (!CredentialInput.validFactor(value)) {
+            rejectInput(correction, "securelogin.recovery_invalid", entry);
+            return;
+        }
+        correction.clear();
         submitted = true;
         submit.active = false;
         entry.setEditable(false);
@@ -74,7 +84,14 @@ final class PasswordResetScreen extends DeviceScreen {
     }
 
     @Override public boolean keyPressed(int key, int scan, int modifiers) {
-        if (key == 257 || key == 335) { submit(); return true; }
+        if (PasswordFormEnter.isEnter(key)) {
+            if (submitted) return true;
+            if (!settingPassword) {
+                submit();
+                return true;
+            }
+            if (SecretEditBox.handleEnter(this, this::submit, entry, confirmation)) return true;
+        }
         return super.keyPressed(key, scan, modifiers);
     }
 
@@ -83,9 +100,17 @@ final class PasswordResetScreen extends DeviceScreen {
         if (confirmation != null) confirmation.setValue("");
     }
 
+    private Component visibleError() {
+        if (submitted) return null;
+        if (error != null) return Component.translatable(error);
+        return SecretEditBox.confirmationWarning(entry, confirmation);
+    }
+
     @Override protected void renderContent(GuiGraphics g, int mx, int my) {
-        String hint = error != null ? error : submitted ? "securelogin.wait"
+        Component problem = visibleError();
+        String hint = submitted ? "securelogin.wait"
                 : settingPassword ? "securelogin.password_length" : "securelogin.reset_factor_hint";
-        paragraph(g, Component.translatable(hint), top + (settingPassword ? 85 : 48), error == null ? MUTED : ROSE);
+        paragraph(g, problem == null ? Component.translatable(hint) : problem,
+                top + (settingPassword ? 85 : 48), problem == null ? MUTED : ROSE);
     }
 }

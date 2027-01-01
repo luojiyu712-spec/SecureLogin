@@ -2,15 +2,21 @@ package com.securelogin.server.account;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.sql.DriverManager;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import com.securelogin.network.Center.Action;
 import com.securelogin.network.Center.Request;
 import com.securelogin.network.AdminPanel;
+import com.securelogin.network.DeviceRotation;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -448,6 +454,9 @@ public class AccountServiceTest {
             assertEquals(AccountService.Decision.NEW, ticket.decision());
             assertTrue(waitFor(service.finish(ticket, "", () -> true)));
             assertEquals(1, count("trusted_devices WHERE approval_method='ADMIN_ENROLLMENT'"));
+            assertTrue(waitFor(service.eligible(ticket, () -> true)));
+            waitFor(service.joined(ticket, false));
+            assertEquals(1, count("login_device_details WHERE method='ADMIN_ENROLLMENT'"));
             assertEquals(10, count("recovery_codes"));
             assertEquals(0, count("registration_invites"));
             assertEquals(AccountService.Prompt.LOGIN, lookup(service, player));
@@ -512,6 +521,181 @@ public class AccountServiceTest {
         return waitFor(service.manage(ticket,request,pending,() -> true));
     }
 
+    private com.securelogin.network.Center.View page(AccountService service, AccountService.Ticket ticket,
+                                                     Action action, int page, UUID target) throws Exception {
+        var request = new Request(UUID.randomUUID(), action, page, target, "", "");
+        return waitFor(service.manage(ticket,request,null,() -> true)).view();
+    }
+
+    @Test public void onlyPlacedTicketsRecordLoginMethodAndDeviceNameAsOfThatJoin() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            String recovery = owner.recoveryCodes().get(0);
+            assertEquals(0, (int) waitFor(service.joined(owner, false)));
+            grant(service, owner, "");
+            assertEquals(0, count("login_history"));
+            assertEquals(0, (int) waitFor(service.joined(owner, false)));
+            waitFor(service.joined(owner, true)); // A duplicate placement cannot overwrite the first.
+            UUID id = owner.deviceId();
+            assertTrue(page(service, owner, Action.HOME, 0, id).rows().contains("DEVICE_HISTORY"));
+            center(service, owner, Action.ALLOW_PASSWORDLESS, id, SECRET, "", null);
+            var quick = quick(service, firstKey, true);
+            grant(service, quick, "");
+            String name = "电脑".repeat(16);
+            center(service, owner, Action.RENAME, id, SECRET, name, null);
+            assertTrue(service.canResumeSession(quick, owner));
+            var joining = service.joined(quick, true);
+            assertFalse(service.canResumeSession(quick, owner));
+            assertEquals(0, (int) waitFor(joining));
+            center(service, quick, Action.RENAME, id, SECRET, "Changed", null);
+            var second = prepare(service, anotherKey(5), "");
+            grant(service, second, recovery);
+            waitFor(service.joined(second, false));
+            var third = prepare(service, anotherKey(6), "");
+            assertTrue(waitFor(service.decideOnline(third, second, false, () -> true)));
+            assertTrue(waitFor(service.eligible(third, () -> true)));
+            waitFor(service.joined(third, false));
+            center(service, third, Action.DELETE_DEVICE, id, SECRET, "", null);
+            var rows = page(service, third, Action.DEVICE_HISTORY, 0, third.deviceId()).rows();
+            assertEquals(List.of(
+                    "JOINED|" + third.deviceId() + "|Device|ONLINE_APPROVAL|0",
+                    "JOINED|" + second.deviceId() + "|Device|RECOVERY_CODE|0",
+                    "JOINED|" + id + "|" + name + "|PASSWORDLESS_LOGIN|1",
+                    "JOINED|" + id + "|Device|INITIAL_ENROLLMENT|0"),
+                    rows.stream().map(row -> row.substring(row.indexOf('|') + 1)).toList());
+            assertTrue(rows.stream().allMatch(row -> row.length() <= 150));
+            assertEquals(4, count("login_device_details"));
+            assertTrue(page(service, third, Action.ALERTS, 0, id).rows().isEmpty());
+            assertThrows(ExecutionException.class, () -> page(service, owner, Action.DEVICE_HISTORY, 0, id));
+            service.release(third);
+            assertThrows(ExecutionException.class, () -> page(service, third, Action.DEVICE_HISTORY, 0, id));
+        }
+    }
+
+    @Test public void v9HistoryPreservesLegacyPagesAndSeparatesAccountsAndAlertCounts() throws Exception {
+        var other = new AccountService.Identity("Separate", UUID.randomUUID(), false);
+        try (var service = start("OPEN")) {
+            assertTrue(attempt(service, player, true, SECRET, ""));
+            assertTrue(attempt(service, other, true, SECRET, ""));
+        }
+        sql("DROP TABLE login_device_details");
+        long at = System.currentTimeMillis();
+        for (String event : List.of("CREDENTIAL_DENIED","JOINED","JOINED","JOINED","JOINED","JOINED",
+                "CREDENTIAL_DENIED","SECOND_FACTOR_DENIED","PASSWORD_RESET","OTHER")) {
+            sql("INSERT INTO login_history(account_id,event,at) SELECT account_id,'" + event + "'," + at +
+                    " FROM accounts WHERE username='TestPlayer'");
+        }
+        sql("INSERT INTO login_history(account_id,event,at) SELECT account_id,'PASSWORD_RESET'," + at +
+                " FROM accounts WHERE username='Separate'");
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            assertEquals(1, count("pragma_user_version WHERE user_version=9"));
+            assertEquals(0, count("login_device_details"));
+            assertEquals(3, (int) waitFor(service.joined(owner, false)));
+            var foreign = waitFor(service.prepare(other, "local", waitFor(service.lookupContext(other)),
+                    firstKey, SECRET.toCharArray(), "", () -> true, () -> true));
+            grant(service, foreign, "");
+            assertEquals(1, (int) waitFor(service.joined(foreign, false)));
+            var first = page(service, owner, Action.DEVICE_HISTORY, 0, foreign.deviceId());
+            assertEquals(5, first.rows().size());
+            assertTrue(first.more());
+            String current = first.rows().get(0);
+            assertTrue(current.endsWith("|JOINED|" + owner.deviceId() + "|Device|DEVICE_LOGIN|0"));
+            String legacy = at + "|JOINED";
+            assertEquals(List.of(legacy,legacy,legacy,legacy), first.rows().subList(1,5));
+            var next = page(service, owner, Action.DEVICE_HISTORY, 1, foreign.deviceId());
+            assertEquals(List.of(legacy), next.rows());
+            assertFalse(next.more());
+            assertEquals(List.of(current.substring(0, current.indexOf('|')) + "|JOINED",legacy,legacy,legacy,legacy),
+                    page(service, owner, Action.HISTORY, 0, foreign.deviceId()).rows());
+            assertEquals(List.of(at + "|OTHER", at + "|PASSWORD_RESET", at + "|SECOND_FACTOR_DENIED",
+                    at + "|CREDENTIAL_DENIED", at + "|CREDENTIAL_DENIED"),
+                    page(service, owner, Action.ALERTS, 0, foreign.deviceId()).rows());
+            assertEquals(1, page(service, foreign, Action.DEVICE_HISTORY, 0, owner.deviceId()).rows().size());
+            var again = prepare(service, firstKey, "");
+            grant(service, again, "");
+            assertEquals(0, (int) waitFor(service.joined(again, false)));
+        }
+    }
+
+    @Test public void deviceDetailsFollowHistoryRetentionAndCannotInjectExtraWireFields() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            waitFor(service.joined(owner, false));
+            sql("UPDATE login_device_details SET device_name='unsafe|value'");
+            assertTrue(page(service, owner, Action.DEVICE_HISTORY, 0, owner.deviceId()).rows().get(0)
+                    .endsWith("|Device|INITIAL_ENROLLMENT|0"));
+            sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<199) " +
+                    "INSERT INTO login_history(account_id,event,at) SELECT account_id,'CREDENTIAL_DENIED'," +
+                    System.currentTimeMillis() + " FROM n,accounts");
+            var next = prepare(service, firstKey, "");
+            grant(service, next, "");
+            assertEquals(199, (int) waitFor(service.joined(next, false)));
+            assertEquals(200, count("login_history"));
+            assertEquals(1, count("login_device_details"));
+            assertEquals(0, count("login_device_details WHERE method='INITIAL_ENROLLMENT'"));
+            sql("UPDATE login_history SET at=1 WHERE event='JOINED'");
+            waitFor(service.cleanExpired());
+            assertEquals(0, count("login_device_details"));
+            assertEquals(0, count("pragma_foreign_key_check"));
+        }
+    }
+
+    @Test public void aDetailWriteFailureRollsBackOnlyHistoryAndLeavesAdmissionIntact() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            sql("CREATE TRIGGER reject_detail BEFORE INSERT ON login_device_details " +
+                    "BEGIN SELECT RAISE(ABORT,'rollback test'); END");
+            assertThrows(ExecutionException.class, () -> waitFor(service.joined(owner, false)));
+            assertTrue(service.locallyEligible(owner));
+            assertEquals(0, count("login_history"));
+            assertEquals(0, count("login_device_details"));
+            var next = prepare(service, firstKey, "");
+            grant(service, next, "");
+            assertTrue(service.canResumeSession(next, owner));
+        }
+    }
+
+    @Test public void alertListenerOnlyReceivesCommittedEventsAndCannotBreakAuthentication() throws Exception {
+        var events = new LinkedBlockingQueue<AccountService.Alert>();
+        Files.createDirectories(config());
+        Files.writeString(config().resolve("accounts.properties"), "registrationMode=OPEN");
+        try (var service = new AccountService(config(), players(), alert -> {
+            events.add(alert);
+            throw new IllegalStateException("listener failure");
+        })) {
+            var owner = prepare(service, firstKey, "");
+            String recovery = owner.recoveryCodes().get(0);
+            grant(service, owner, "");
+            waitFor(service.joined(owner, false));
+            var ctx = waitFor(service.lookupContext(player));
+            var live = new AtomicBoolean(true);
+            assertNull(waitFor(service.prepare(player, "local", ctx, firstKey, SECRET.toCharArray(), "",
+                    () -> { live.set(false); return false; }, live::get)));
+            assertFalse(waitFor(service.finish(prepare(service, anotherKey(1), ""), "A".repeat(22), () -> false)));
+            sql("CREATE TRIGGER reject_denial BEFORE INSERT ON login_history WHEN NEW.event='CREDENTIAL_DENIED' " +
+                    "BEGIN SELECT RAISE(ABORT,'rollback test'); END");
+            assertThrows(ExecutionException.class, () -> attempt(service, player, false, SECRET + "wrong", ""));
+            sql("DROP TRIGGER reject_denial");
+            assertEquals(1, count("login_history"));
+            assertFalse(attempt(service, player, false, SECRET + "wrong", ""));
+            assertFalse(waitFor(service.finish(prepare(service, anotherKey(1), ""), "A".repeat(22), () -> true)));
+            var permit = waitFor(service.verifyResetFactor(player, "local", ctx, recovery, () -> true));
+            String password = SECRET + "new";
+            assertTrue(waitFor(service.resetPassword(permit, password.toCharArray(), () -> true)));
+            for (String event : List.of("CREDENTIAL_DENIED","SECOND_FACTOR_DENIED","PASSWORD_RESET"))
+                assertEquals(new AccountService.Alert(player, owner.accountId(), event), events.poll(5, TimeUnit.SECONDS));
+            assertTrue(events.isEmpty());
+            var next = waitFor(service.prepare(player, "local", waitFor(service.lookupContext(player)),
+                    firstKey, password.toCharArray(), "", () -> true, () -> true));
+            grant(service, next, "");
+            assertEquals(3, (int) waitFor(service.joined(next, false)));
+        }
+    }
+
     @Test public void authenticatorEnrollmentConsumesItsStepAndOneLaterStepAuthorizesOnlyOneDevice() throws Exception {
         var begin = com.securelogin.network.Center.Action.BEGIN_TOTP;
         var confirm = com.securelogin.network.Center.Action.CONFIRM_TOTP;
@@ -534,7 +718,12 @@ public class AccountServiceTest {
             String fresh = Totp.code(seed,step+1);
             var first = service.finish(a,fresh,() -> true);
             var second = service.finish(b,fresh,() -> true);
-            assertNotEquals(waitFor(first),waitFor(second));
+            boolean firstWon = waitFor(first);
+            assertNotEquals(firstWon, waitFor(second));
+            var accepted = firstWon ? a : b;
+            assertTrue(waitFor(service.eligible(accepted, () -> true)));
+            assertEquals(2, (int) waitFor(service.joined(accepted, false)));
+            assertEquals(1, count("login_device_details WHERE method='TOTP'"));
             assertEquals(1,count("trusted_devices WHERE approval_method='TOTP'"));
             assertEquals(2,count("login_history WHERE event='SECOND_FACTOR_DENIED'"));
             assertEquals(0,count("recovery_codes WHERE used_at IS NOT NULL"));
@@ -546,6 +735,408 @@ public class AccountServiceTest {
     private AccountService.Ticket quick(AccountService service, byte[] key, boolean signed) throws Exception {
         return waitFor(service.preparePasswordless(player, "local", waitFor(service.lookupContext(player)),
                 key, () -> signed, () -> true));
+    }
+
+    private AccountService.Ticket enableQuickLogin(AccountService service, byte[] key, String code) throws Exception {
+        var ticket = prepare(service, key, "");
+        grant(service, ticket, code);
+        center(service,ticket,Action.ALLOW_PASSWORDLESS,ticket.deviceId(),SECRET,"",null);
+        service.joined(ticket);
+        return ticket;
+    }
+
+    @Test public void successfulResetClearsAllAccountOptInsButKeepsDevicesTrustedAfterRestart() throws Exception {
+        byte[] second = anotherKey(42);
+        String updated = SECRET + "new";
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            var codes = owner.recoveryCodes();
+            grant(service,owner,"");
+            center(service,owner,Action.ALLOW_PASSWORDLESS,owner.deviceId(),SECRET,"",null);
+            var other = enableQuickLogin(service,second,codes.get(0));
+            var pending = quick(service,second,true);
+            var ctx = waitFor(service.lookupContext(player));
+            var permit = waitFor(service.verifyResetFactor(player,"local",ctx,codes.get(1),() -> true));
+            assertNotNull(permit);
+            assertEquals(2,count("trusted_devices WHERE passwordless=1"));
+            assertTrue(waitFor(service.resetPassword(permit,updated.toCharArray(),() -> true)));
+            assertFalse(service.locallyEligible(owner));
+            assertFalse(service.locallyEligible(other));
+            assertFalse(waitFor(service.finish(pending,"",() -> true)));
+            assertFalse(waitFor(service.lookupContext(player)).offersPasswordless());
+        }
+        try (var service = start("OPEN")) {
+            assertNull(quick(service,firstKey,true));
+            assertNull(quick(service,second,true));
+            assertEquals(2,count("trusted_devices WHERE passwordless=0 AND device_status='TRUSTED'"));
+            assertFalse(attempt(service,player,false,SECRET,""));
+            assertTrue(attempt(service,player,false,updated,""));
+            var secondLogin = waitFor(service.prepare(player,"local",waitFor(service.lookupContext(player)),
+                    second,updated.toCharArray(),"",() -> true,() -> true));
+            assertEquals(AccountService.Decision.TRUSTED,secondLogin.decision());
+            grant(service,secondLogin,"");
+        }
+    }
+
+    @Test public void ordinaryChangeKeepsOptInAndFailedResetRollsBackPasswordAndDeviceSettings() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            String recovery = owner.recoveryCodes().get(0);
+            grant(service,owner,"");
+            center(service,owner,Action.ALLOW_PASSWORDLESS,owner.deviceId(),SECRET,"",null);
+            var ctx = waitFor(service.lookupContext(player));
+            var permit = waitFor(service.verifyResetFactor(player,"local",ctx,recovery,() -> true));
+            sql("CREATE TRIGGER reject_reset BEFORE INSERT ON login_history WHEN NEW.event='PASSWORD_RESET' "
+                    + "BEGIN SELECT RAISE(ABORT,'rollback test'); END");
+            assertThrows(ExecutionException.class,() -> waitFor(service.resetPassword(permit,(SECRET+"err").toCharArray(),() -> true)));
+            assertEquals(ctx,waitFor(service.lookupContext(player)));
+            assertTrue(service.locallyEligible(owner));
+            waitFor(service.issueRecovery(player.name(), false));
+            center(service,owner,Action.PASSWORD,owner.deviceId(),SECRET,SECRET+"new",null);
+            assertFalse(service.locallyEligible(owner));
+            assertEquals(1, count("audit_logs WHERE action='PLAYER_PASSWORD'"));
+            assertEquals(0, count("admin_recovery"));
+            grant(service,quick(service,firstKey,true),"");
+            assertTrue(attempt(service,player,false,SECRET+"new",""));
+        }
+    }
+
+    @Test public void passwordChangeCanClearAllQuickLoginsWithoutRevokingTrustedKeysOrOtherAccounts() throws Exception {
+        byte[] second = anotherKey(69);
+        String updated = SECRET + "updated";
+        var independent = new AccountService.Identity("Independent", UUID.randomUUID(), false);
+        UUID firstId, secondId;
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            String recovery = owner.recoveryCodes().get(0);
+            grant(service, owner, "");
+            waitFor(service.joined(owner, false));
+            firstId = owner.deviceId();
+            center(service, owner, Action.ALLOW_PASSWORDLESS, firstId, SECRET, "", null);
+            var other = enableQuickLogin(service, second, recovery);
+            secondId = other.deviceId();
+            var separate = waitFor(service.prepare(independent, "local", waitFor(service.lookupContext(independent)),
+                    firstKey, SECRET.toCharArray(), "", () -> true, () -> true));
+            grant(service, separate, "");
+            center(service, separate, Action.ALLOW_PASSWORDLESS, separate.deviceId(), SECRET, "", null);
+            waitFor(service.issueRecovery(player.name(), false));
+            waitFor(service.issueRecovery(independent.name(), false));
+            var pending = quick(service, second, true);
+            var granted = quick(service, firstKey, true);
+            grant(service, granted, "");
+            assertTrue(service.canResumeSession(granted, owner));
+            var rows = page(service, owner, Action.HOME, 0, firstId).rows();
+            assertTrue(rows.contains("PASSWORD_CLEAR_QUICK"));
+            assertTrue(rows.contains("RECOVERY_LEFT=9"));
+            assertTrue(page(service, separate, Action.HOME, 0, firstId).rows().contains("RECOVERY_LEFT=10"));
+            var result = center(service, owner, Action.PASSWORD_CLEAR_QUICK, firstId, SECRET, updated, null);
+            assertEquals(Action.HOME, result.view().action());
+            assertTrue(result.view().rows().contains("RECOVERY_LEFT=9"));
+            assertFalse(service.locallyEligible(owner));
+            assertFalse(service.locallyEligible(other));
+            assertFalse(service.locallyEligible(granted));
+            assertFalse(waitFor(service.finish(pending, "", () -> true)));
+            assertFalse(waitFor(service.lookupContext(player)).offersPasswordless());
+            assertTrue(waitFor(service.eligible(separate, () -> true)));
+            assertTrue(waitFor(service.lookupContext(independent)).offersPasswordless());
+            assertEquals(1, count("trusted_devices WHERE passwordless=1"));
+            assertEquals(1, count("admin_recovery"));
+            assertEquals(1, count("admin_recovery WHERE account_id='" + separate.accountId() + "'"));
+            assertEquals(1, count("audit_logs WHERE action='PLAYER_PASSWORD_CLEAR_QUICK' AND actor_id='" + firstId + "'"));
+            assertEquals(0, count("audit_logs WHERE action='PLAYER_PASSWORD'"));
+        }
+        try (var service = start("OPEN")) {
+            assertNull(quick(service, firstKey, true));
+            assertNull(quick(service, second, true));
+            assertFalse(attempt(service, player, false, SECRET, ""));
+            for (byte[] key : List.of(firstKey, second)) {
+                var ticket = waitFor(service.prepare(player, "local", waitFor(service.lookupContext(player)),
+                        key, updated.toCharArray(), "", () -> true, () -> true));
+                assertEquals(AccountService.Decision.TRUSTED, ticket.decision());
+                assertEquals(key == firstKey ? firstId : secondId, ticket.deviceId());
+                grant(service, ticket, "");
+            }
+            grant(service, waitFor(service.preparePasswordless(independent, "local",
+                    waitFor(service.lookupContext(independent)), firstKey, () -> true, () -> true)), "");
+        }
+    }
+
+    @Test public void passwordAndQuickLoginChangeRequiresLivePlacedCallerAndValidCredentials() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            grant(service, owner, "");
+            var action = Action.PASSWORD_CLEAR_QUICK;
+            UUID id = owner.deviceId();
+            String next = SECRET + "new";
+            center(service, owner, Action.ALLOW_PASSWORDLESS, id, SECRET, "", null);
+            assertThrows(ExecutionException.class, () -> center(service, owner, action, id, SECRET, next, null));
+            waitFor(service.joined(owner, false));
+            var wrongPage = new Request(UUID.randomUUID(), action, 1, id, SECRET, next);
+            assertThrows(ExecutionException.class, () -> waitFor(service.manage(owner, wrongPage, null, () -> true)));
+            var offline = new Request(UUID.randomUUID(), action, 0, id, SECRET, next);
+            assertThrows(ExecutionException.class, () -> waitFor(service.manage(owner, offline, null, () -> false)));
+            assertThrows(ExecutionException.class, () -> center(service, owner, action, UUID.randomUUID(), SECRET, next, null));
+            assertThrows(ExecutionException.class, () -> center(service, owner, action, id, SECRET + "wrong", next, null));
+            assertThrows(ExecutionException.class, () -> center(service, owner, action, id, SECRET, "short", null));
+            assertThrows(ExecutionException.class, () -> center(service, owner, action, id, SECRET, "a".repeat(129), null));
+            assertTrue(waitFor(service.eligible(owner, () -> true)));
+            assertEquals(0, count("audit_logs WHERE action='PLAYER_PASSWORD_CLEAR_QUICK'"));
+            grant(service, quick(service, firstKey, true), "");
+            grant(service, prepare(service, firstKey, ""), "");
+        }
+    }
+
+    @Test public void passwordCommitFailureLeavesPriorCredentialsQuickLoginsAndOutstandingTicketsUsable() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            String recovery = owner.recoveryCodes().get(0);
+            grant(service, owner, "");
+            waitFor(service.joined(owner, false));
+            center(service, owner, Action.ALLOW_PASSWORDLESS, owner.deviceId(), SECRET, "", null);
+            byte[] second = anotherKey(70);
+            var other = enableQuickLogin(service, second, recovery);
+            waitFor(service.issueRecovery(player.name(), false));
+            var pending = quick(service, second, true);
+            var granted = quick(service, firstKey, true);
+            grant(service, granted, "");
+            // Reject COMMIT itself, after the password, opt-ins, admin recovery and audit were all edited.
+            sql("CREATE TABLE deferred_failure(id TEXT REFERENCES accounts(account_id) DEFERRABLE INITIALLY DEFERRED)");
+            sql("CREATE TRIGGER reject_commit AFTER INSERT ON audit_logs " +
+                    "WHEN NEW.action IN ('PLAYER_PASSWORD','PLAYER_PASSWORD_CLEAR_QUICK') " +
+                    "BEGIN INSERT INTO deferred_failure VALUES('missing'); END");
+            for (var action : List.of(Action.PASSWORD, Action.PASSWORD_CLEAR_QUICK)) {
+                var failed = assertThrows(ExecutionException.class, () ->
+                        center(service, owner, action, owner.deviceId(), SECRET, SECRET + "new", null));
+                assertTrue(failed.getCause() instanceof java.sql.SQLException);
+                assertTrue(service.canResumeSession(granted, owner));
+                assertTrue(waitFor(service.eligible(other, () -> true)));
+                assertEquals(0, count("audit_logs WHERE action IN ('PLAYER_PASSWORD','PLAYER_PASSWORD_CLEAR_QUICK')"));
+                assertEquals(2, count("trusted_devices WHERE passwordless=1"));
+                assertEquals(1, count("admin_recovery"));
+            }
+            grant(service, pending, "");
+            grant(service, prepare(service, firstKey, ""), "");
+            assertFalse(attempt(service, player, false, SECRET + "new", ""));
+        }
+    }
+
+    @Test public void recoveryCountReflectsOnlyUsedOrConfirmedCodesAndNeverReturnsSecretsOnHome() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service, firstKey, "");
+            var original = owner.recoveryCodes();
+            grant(service, owner, "");
+            UUID id = owner.deviceId();
+            assertTrue(page(service, owner, Action.HOME, 0, id).rows().contains("RECOVERY_LEFT=10"));
+            grant(service, prepare(service, anotherKey(71), ""), original.get(0));
+            var draft = center(service, owner, Action.BEGIN_CODES, id, SECRET, "", null);
+            var cancelled = center(service, owner, Action.HOME, id, "", "", draft.pending());
+            assertNull(cancelled.pending());
+            assertTrue(cancelled.view().rows().contains("RECOVERY_LEFT=9"));
+            assertThrows(ExecutionException.class, () ->
+                    center(service, owner, Action.CONFIRM_CODES, id, "", "", cancelled.pending()));
+            grant(service, prepare(service, anotherKey(72), ""), original.get(1));
+            assertTrue(page(service, owner, Action.HOME, 0, id).rows().contains("RECOVERY_LEFT=8"));
+            sql("UPDATE recovery_codes SET used_at=1 WHERE used_at IS NULL");
+            assertTrue(page(service, owner, Action.HOME, 0, id).rows().contains("RECOVERY_LEFT=0"));
+            var rotation = center(service, owner, Action.BEGIN_CODES, id, SECRET, "", null);
+            var confirmed = center(service, owner, Action.CONFIRM_CODES, id, "", "", rotation.pending());
+            assertEquals(Action.HOME, confirmed.view().action());
+            assertTrue(confirmed.view().rows().contains("RECOVERY_LEFT=10"));
+            for (var row : confirmed.view().rows()) {
+                assertFalse(original.stream().anyMatch(row::contains));
+                assertFalse(rotation.view().rows().stream().anyMatch(row::contains));
+            }
+            grant(service, prepare(service, anotherKey(73), ""), rotation.view().rows().get(0));
+            assertTrue(page(service, owner, Action.HOME, 0, id).rows().contains("RECOVERY_LEFT=9"));
+        }
+    }
+
+    @Test public void signOutPreservesCallerAndOtherAccountsButInvalidatesAllEarlierSessionsAndChallenges() throws Exception {
+        byte[] second = anotherKey(45);
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            var codes = owner.recoveryCodes();
+            grant(service,owner,"");
+            service.joined(owner);
+            center(service,owner,Action.ALLOW_PASSWORDLESS,owner.deviceId(),SECRET,"",null);
+            var other = enableQuickLogin(service,second,codes.get(0));
+            var independent = new AccountService.Identity("Independent",UUID.randomUUID(),false);
+            var separate = waitFor(service.prepare(independent,"local",waitFor(service.lookupContext(independent)),
+                    firstKey,SECRET.toCharArray(),"",() -> true,() -> true));
+            grant(service,separate,"");
+            center(service,separate,Action.ALLOW_PASSWORDLESS,separate.deviceId(),SECRET,"",null);
+            var before = waitFor(service.lookupContext(player));
+            var pending = quick(service,second,true);
+            var retry = quick(service,firstKey,true);
+            grant(service,retry,"");
+            assertTrue(service.canResumeSession(retry,owner));
+            assertTrue(center(service,owner,Action.HOME,owner.deviceId(),"","",null).view().rows().contains("SIGN_OUT_OTHERS"));
+            var result = center(service,owner,Action.SIGN_OUT_OTHERS,owner.deviceId(),SECRET,"",null);
+            assertEquals(Action.HOME,result.view().action());
+            assertEquals("others_signed_out",result.view().notice());
+            assertFalse(service.locallyEligible(other));
+            assertFalse(service.locallyEligible(retry));
+            assertFalse(waitFor(service.finish(pending,"",() -> true)));
+            assertNull(waitFor(service.preparePasswordless(player,"local",before,firstKey,() -> true,() -> true)));
+            assertNull(waitFor(service.prepare(player,"local",before,second,SECRET.toCharArray(),"",() -> true,() -> true)));
+            assertTrue(waitFor(service.eligible(owner,() -> true)));
+            assertTrue(waitFor(service.eligible(separate,() -> true)));
+            assertTrue(waitFor(service.lookupContext(independent)).offersPasswordless());
+            assertEquals(1,count("audit_logs WHERE action='PLAYER_SIGN_OUT_OTHERS' AND actor_id='"+owner.deviceId()+"'"));
+            assertNull(quick(service,second,true));
+            grant(service,prepare(service,second,""),"");
+            center(service,owner,Action.SIGN_OUT_OTHERS,owner.deviceId(),SECRET,"",null);
+            assertEquals(before.epoch()+2,waitFor(service.lookupContext(player)).epoch());
+            var fresh = quick(service,firstKey,true);
+            grant(service,fresh,"");
+            assertTrue(service.canResumeSession(fresh,owner));
+        }
+        try (var service = start("OPEN")) {
+            assertNull(quick(service,second,true));
+            grant(service,quick(service,firstKey,true),"");
+            grant(service,prepare(service,second,""),"");
+        }
+    }
+
+    @Test public void signOutNeedsLiveOwnerPasswordAndCommitBeforeInvalidatingAnyTicket() throws Exception {
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            String code = owner.recoveryCodes().get(0);
+            grant(service,owner,"");
+            var other = enableQuickLogin(service,anotherKey(46),code);
+            var before = waitFor(service.lookupContext(player));
+            var action = Action.SIGN_OUT_OTHERS;
+            assertThrows(ExecutionException.class,() -> center(service,owner,action,owner.deviceId(),SECRET,"",null));
+            service.joined(owner);
+            assertThrows(ExecutionException.class,() -> center(service,owner,action,owner.deviceId(),SECRET+"bad","",null));
+            assertThrows(ExecutionException.class,() -> center(service,owner,action,other.deviceId(),SECRET,"",null));
+            sql("CREATE TRIGGER reject_signout BEFORE INSERT ON audit_logs WHEN NEW.action='PLAYER_SIGN_OUT_OTHERS' "
+                    + "BEGIN SELECT RAISE(ABORT,'rollback test'); END");
+            assertThrows(ExecutionException.class,() -> center(service,owner,action,owner.deviceId(),SECRET,"",null));
+            assertEquals(before,waitFor(service.lookupContext(player)));
+            assertTrue(waitFor(service.eligible(owner,() -> true)));
+            assertTrue(waitFor(service.eligible(other,() -> true)));
+            assertEquals(1,count("trusted_devices WHERE passwordless=1"));
+            assertEquals(0,count("audit_logs WHERE action='PLAYER_SIGN_OUT_OTHERS'"));
+        }
+    }
+
+    private static Request rotate(AccountService.Ticket ticket, KeyPair replacement, String password) throws Exception {
+        UUID nonce = UUID.randomUUID();
+        return new Request(nonce,Action.ROTATE_KEY,0,ticket.deviceId(),password,
+                DeviceRotation.sign(nonce,ticket.accountId(),ticket.deviceId(),replacement));
+    }
+
+    @Test public void rotationAtCapacityTransfersLivePreferencesAndOnlyRetiresTheOldDevice() throws Exception {
+        Files.createDirectories(config());
+        Files.writeString(config().resolve("management.properties"),"maximumTrustedDevices=2");
+        var replacement = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] next = replacement.getPublic().getEncoded();
+        byte[] second = anotherKey(61);
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            String code = owner.recoveryCodes().get(0);
+            grant(service,owner,"");
+            service.joined(owner);
+            assertTrue(center(service,owner,Action.HOME,owner.deviceId(),"","",null).view().rows().contains("ROTATE_KEY"));
+            center(service,owner,Action.RENAME,owner.deviceId(),SECRET,"Laptop",null);
+            center(service,owner,Action.ALLOW_PASSWORDLESS,owner.deviceId(),SECRET,"",null);
+            var other = prepare(service,second,"");
+            grant(service,other,code);
+            var pending = quick(service,firstKey,true);
+            assertNotNull(pending);
+            var resuming = quick(service,firstKey,true);
+            grant(service,resuming,"");
+            assertTrue(service.canResumeSession(resuming,owner));
+            var prior = waitFor(service.lookupContext(player));
+            var request = rotate(owner,replacement,SECRET);
+            var result = waitFor(service.manage(owner,request,null,() -> true));
+            assertEquals(Action.ROTATE_KEY,result.view().action());
+            assertEquals("key_rotated",result.view().notice());
+            assertEquals(owner.deviceId(),result.view().device());
+            assertEquals(java.util.List.of(request.nonce().toString()),result.view().rows());
+            assertNull(result.pending());
+            assertEquals(prior,waitFor(service.lookupContext(player)));
+            assertFalse(service.locallyEligible(owner));
+            assertFalse(service.locallyEligible(resuming));
+            assertFalse(waitFor(service.finish(pending,"",() -> true)));
+            assertTrue(waitFor(service.eligible(other,() -> true)));
+            assertNull(quick(service,firstKey,true));
+            assertNull(prepare(service,firstKey,""));
+            assertNull(quick(service,second,true));
+            var fresh = quick(service,next,true);
+            grant(service,fresh,"");
+            assertNotEquals(owner.deviceId(),fresh.deviceId());
+            assertEquals(2,count("trusted_devices WHERE device_status='TRUSTED'"));
+            assertEquals(1,count("trusted_devices WHERE device_status='BLOCKED' AND passwordless=0 AND device_id='"+owner.deviceId()+"'"));
+            assertEquals(1,count("trusted_devices WHERE approval_method='KEY_ROTATION' AND passwordless=1 AND device_name='Laptop'"));
+            assertEquals(1,count("audit_logs WHERE action='PLAYER_ROTATE_KEY' AND actor_id='"+owner.deviceId()
+                    +"' AND device_id='"+fresh.deviceId()+"'"));
+        }
+        try (var service = start("OPEN")) {
+            assertNull(prepare(service,firstKey,""));
+            assertNull(quick(service,firstKey,true));
+            grant(service,quick(service,next,true),"");
+            grant(service,prepare(service,second,""),"");
+        }
+    }
+
+    @Test public void rotationRequiresJoinedOwnerPasswordAndProofOfAnUnusedKey() throws Exception {
+        var generator = KeyPairGenerator.getInstance("Ed25519");
+        var original = generator.generateKeyPair();
+        var known = generator.generateKeyPair();
+        var fresh = generator.generateKeyPair();
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,original.getPublic().getEncoded(),"");
+            String code = owner.recoveryCodes().get(0);
+            grant(service,owner,"");
+            var other = prepare(service,known.getPublic().getEncoded(),"");
+            grant(service,other,code);
+            var request = rotate(owner,fresh,SECRET);
+            assertThrows(ExecutionException.class,() -> waitFor(service.manage(owner,request,null,() -> true)));
+            service.joined(owner);
+            assertThrows(ExecutionException.class,() -> waitFor(service.manage(owner,request,null,() -> false)));
+            var wrongDevice = new Request(request.nonce(),Action.ROTATE_KEY,0,other.deviceId(),SECRET,request.value());
+            var wrongPage = new Request(request.nonce(),Action.ROTATE_KEY,1,owner.deviceId(),SECRET,request.value());
+            var wrongNonce = new Request(UUID.randomUUID(),Action.ROTATE_KEY,0,owner.deviceId(),SECRET,request.value());
+            for (Request invalid : java.util.List.of(wrongDevice, wrongPage, wrongNonce,
+                    rotate(owner,fresh,SECRET+"bad"), rotate(owner,original,SECRET), rotate(owner,known,SECRET))) {
+                assertThrows(ExecutionException.class,() -> waitFor(service.manage(owner,invalid,null,() -> true)));
+            }
+            assertTrue(service.locallyEligible(other));
+            assertTrue(waitFor(service.restrictDevice(player.name(),false,other.deviceId(),true)));
+            assertThrows(ExecutionException.class,() -> waitFor(service.manage(owner,rotate(owner,known,SECRET),null,() -> true)));
+            assertTrue(waitFor(service.eligible(owner,() -> true)));
+            assertEquals(1,count("trusted_devices WHERE device_status='TRUSTED'"));
+            assertEquals(1,count("trusted_devices WHERE device_status='BLOCKED'"));
+            assertEquals(0,count("audit_logs WHERE action='PLAYER_ROTATE_KEY'"));
+        }
+    }
+
+    @Test public void rotationRollbackKeepsOriginalTicketsAndRetryKeepsPasswordRequired() throws Exception {
+        var replacement = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        try (var service = start("OPEN")) {
+            var owner = prepare(service,firstKey,"");
+            grant(service,owner,"");
+            service.joined(owner);
+            var pending = prepare(service,firstKey,"");
+            sql("CREATE TRIGGER reject_rotation BEFORE INSERT ON audit_logs WHEN NEW.action='PLAYER_ROTATE_KEY' "
+                    + "BEGIN SELECT RAISE(ABORT,'rollback test'); END");
+            assertThrows(ExecutionException.class,() -> waitFor(service.manage(owner,rotate(owner,replacement,SECRET),null,() -> true)));
+            assertEquals(1,count("trusted_devices"));
+            assertEquals(1,count("trusted_devices WHERE device_status='TRUSTED'"));
+            assertTrue(waitFor(service.eligible(owner,() -> true)));
+            grant(service,pending,"");
+            sql("DROP TRIGGER reject_rotation");
+            waitFor(service.manage(owner,rotate(owner,replacement,SECRET),null,() -> true));
+            assertFalse(service.locallyEligible(pending));
+            assertFalse(waitFor(service.lookupContext(player)).offersPasswordless());
+            var next = prepare(service,replacement.getPublic().getEncoded(),"");
+            assertEquals(AccountService.Decision.TRUSTED,next.decision());
+            grant(service,next,"");
+            assertNull(prepare(service,firstKey,""));
+            assertEquals(10,count("recovery_codes WHERE used_at IS NULL"));
+        }
     }
 
     @Test public void passwordlessRequiresExplicitOptInCurrentPasswordAndMatchingLiveDevice() throws Exception {
@@ -848,7 +1439,12 @@ public class AccountServiceTest {
             var b=prepare(service,anotherKey(4),"");
             var one=service.finish(a,live,() -> true);
             var two=service.finish(b,live,() -> true);
-            assertNotEquals(waitFor(one),waitFor(two));
+            boolean firstWon = waitFor(one);
+            assertNotEquals(firstWon, waitFor(two));
+            var accepted = firstWon ? a : b;
+            assertTrue(waitFor(service.eligible(accepted, () -> true)));
+            waitFor(service.joined(accepted, false));
+            assertEquals(1, count("login_device_details WHERE method='ADMIN_RECOVERY'"));
             assertEquals(0,count("admin_recovery"));
             assertEquals(1,count("trusted_devices WHERE approval_method='ADMIN_RECOVERY'"));
             assertEquals(20,count("recovery_codes WHERE used_at IS NULL"));
@@ -896,6 +1492,7 @@ public class AccountServiceTest {
             String backup=owner.recoveryCodes().get(0);
             assertTrue(waitFor(service.finish(owner,"",() -> true)));
             assertFalse(waitFor(service.finish(prepare(service,anotherKey(1),""),backup,() -> true)));
+            assertEquals(0,count("login_history WHERE event='SECOND_FACTOR_DENIED'"));
             assertEquals(10,count("recovery_codes WHERE used_at IS NULL"));
             sql("INSERT INTO login_history(account_id,event,at) SELECT account_id,'JOINED',1 FROM accounts");
             waitFor(service.cleanExpired());
@@ -989,6 +1586,7 @@ public class AccountServiceTest {
         sql("ALTER TABLE audit_logs DROP COLUMN actor_id");
         sql("ALTER TABLE audit_logs DROP COLUMN actor_type");
         sql("DROP TABLE account_totp");
+        sql("DROP TABLE login_device_details");
         sql("DROP TABLE login_history");
         sql("ALTER TABLE trusted_devices DROP COLUMN passwordless");
         sql("PRAGMA user_version=2");

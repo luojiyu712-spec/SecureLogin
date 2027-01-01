@@ -15,13 +15,7 @@ import net.minecraftforge.network.simple.SimpleChannel;
 
 final class AdminPackets {
     static void register(SimpleChannel channel) {
-        channel.registerMessage(3, Request.class, (r,b) -> {
-            b.writeUUID(r.nonce()); b.writeEnum(r.action()); b.writeInt(r.index()); b.writeUtf(r.filter(),16);
-        }, b -> {
-            var r = new Request(b.readUUID(),b.readEnum(Action.class),b.readInt(),b.readUtf(16));
-            if (b.isReadable()) throw new IllegalArgumentException("Invalid admin request");
-            return r;
-        }, (r,src) -> {
+        channel.registerMessage(3, Request.class, AdminPackets::writeRequest, AdminPackets::readRequest, (r,src) -> {
             var ctx = src.get();
             var c = ctx.getNetworkManager();
             if (SecureTransport.isProtected(c) && AdminConsole.claim(c,r.nonce()))
@@ -35,6 +29,16 @@ final class AdminPackets {
                     DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> AdminScreen.receive(c,v)));
             ctx.setPacketHandled(true);
         }, Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+    }
+
+    static void writeRequest(Request r, FriendlyByteBuf b) {
+        b.writeUUID(r.nonce()); b.writeEnum(r.action()); b.writeInt(r.index()); b.writeUtf(r.filter(),16);
+    }
+
+    static Request readRequest(FriendlyByteBuf b) {
+        var r = new Request(b.readUUID(),b.readEnum(Action.class),b.readInt(),b.readUtf(16));
+        if (b.isReadable()) throw new IllegalArgumentException("Invalid admin request");
+        return r;
     }
 
     static void write(View v, FriendlyByteBuf b) {

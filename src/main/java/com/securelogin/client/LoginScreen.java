@@ -6,7 +6,6 @@ import com.securelogin.network.DeviceChallenge;
 import com.securelogin.network.DeviceChallenge.Mode;
 import com.securelogin.network.LoginProtocol;
 import java.nio.file.Path;
-import java.security.Signature;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -25,7 +24,7 @@ import net.minecraftforge.network.NetworkEvent;
 import static com.securelogin.client.AuthPanel.*;
 
 public final class LoginScreen extends DeviceScreen {
-    private static final ThreadPoolExecutor KEY_WORKER = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
+    static final ThreadPoolExecutor KEY_WORKER = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(2), task -> {
                 var thread = new Thread(task, "SecureLogin device key");
                 thread.setDaemon(true);
@@ -40,10 +39,14 @@ public final class LoginScreen extends DeviceScreen {
     private SecretEditBox invite;
     private Button submit;
     private String errorKey;
+    private final CredentialCorrection correction = new CredentialCorrection(key -> errorKey = key);
     private boolean submitted;
     private boolean sent;
     private byte[] publicKey;
     private byte[] signature;
+    private DeviceKeyStore.Registration pendingRegistration;
+    DeviceKeyStore.Source keyChoice = DeviceKeyStore.Source.ACTIVE;
+    DeviceKeyStore.ChoiceRequired observed;
 
     private LoginScreen(ConnectScreen parent, Connection connection, ClientHandshakePacketListenerImpl listener,
                        DeviceChallenge challenge) {
@@ -80,7 +83,8 @@ public final class LoginScreen extends DeviceScreen {
         }
         if (mc.screen instanceof DeviceCheckScreen probe && prompt.stage() == LoginProtocol.Stage.CREDENTIALS
                 && probe.connection == connection && probe.challenge.equals(challenge) && probe.canSubmit()) {
-            probe.show(new LoginScreen(probe.parent, connection, listener, challenge));
+            var form = new LoginScreen(probe.parent, connection, listener, challenge);
+            probe.show(probe.choice != null ? new DeviceRecoveryScreen(form, probe.choice) : form);
         }
         if (mc.screen instanceof ConnectScreen parent && ((ConnectScreenAccessor) parent).securelogin$connection() == connection
                 && prompt.stage() == LoginProtocol.Stage.CREDENTIALS && prompt.codes().isEmpty()) {
@@ -96,6 +100,7 @@ public final class LoginScreen extends DeviceScreen {
             case CHECK_DEVICE -> screen.fail("securelogin.denied");
             case CREDENTIALS -> {
                 if (screen instanceof LoginScreen form && prompt.codes().isEmpty()) form.answerCredentials(ctx, query);
+                else if (screen instanceof DeviceRecoveryScreen && prompt.codes().isEmpty()) LoginProtocol.respondWait(ctx, query);
                 else if (screen instanceof PasswordResetScreen reset && !reset.settingPassword) reset.answer(ctx, query);
                 else screen.fail("securelogin.denied");
             }
@@ -112,9 +117,11 @@ public final class LoginScreen extends DeviceScreen {
                 if (screen instanceof RecoveryCodesScreen codes && prompt.codes().isEmpty()) codes.answer(ctx, query);
                 else if (screen instanceof LoginScreen form && form.sent && challenge.mode() != Mode.LOGIN
                         && CredentialInput.validCodes(prompt.codes())) {
-                    var codes = new RecoveryCodesScreen(form, prompt.codes());
+                    // Transfer ownership before setScreen calls removed() on the form.
+                    var codes = new RecoveryCodesScreen(form, prompt.codes(), form.takeRegistration());
                     form.show(codes);
                     if (mc.screen == codes) LoginProtocol.respondWait(ctx, query);
+                    else codes.abandonRegistration();
                 } else screen.fail("securelogin.denied");
             }
             case WAIT_DEVICE, WAIT_REPLACE -> {
@@ -183,7 +190,7 @@ public final class LoginScreen extends DeviceScreen {
     }
 
     private SecretEditBox field(String label, String hint, int y, SecretEditBox old) {
-        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, key -> errorKey = key);
+        var box = new SecretEditBox(font, left, y, inner, Component.translatable(label), hint, correction);
         if (old != null) box.takeValueFrom(old);
         box.setEditable(!submitted);
         addRenderableWidget(box.visibilityButton());
@@ -197,17 +204,22 @@ public final class LoginScreen extends DeviceScreen {
             fail("securelogin.tls_required");
             return;
         }
-        if (password.rejectedInput() || (confirmation != null && confirmation.rejectedInput()) || (invite != null && invite.rejectedInput())) {
-            errorKey = "securelogin.input_rejected";
+        var rejected = SecretEditBox.firstRejected(password, confirmation, invite);
+        if (rejected != null) {
+            rejectInput(correction, "securelogin.input_rejected", rejected);
             return;
         }
         String token = invite == null ? "" : invite.getValue();
-        errorKey = CredentialInput.error(password.getValue(), confirmation == null ? "" : confirmation.getValue(),
+        String invalid = CredentialInput.error(password.getValue(), confirmation == null ? "" : confirmation.getValue(),
                 token, !registration, challenge.mode() == Mode.INVITE);
-        if (errorKey == null && challenge.mode() == Mode.MIGRATE && !CredentialInput.validToken(token)) {
-            errorKey = "securelogin.binding_invalid";
+        if (invalid == null && challenge.mode() == Mode.MIGRATE && !CredentialInput.validToken(token)) {
+            invalid = "securelogin.binding_invalid";
         }
-        if (errorKey != null) return;
+        if (invalid != null) {
+            rejectInput(correction, invalid, CredentialFocus.target(invalid, password, confirmation, invite));
+            return;
+        }
+        correction.clear();
         submitted = true;
         submit.active = false;
         password.setEditable(false);
@@ -227,22 +239,38 @@ public final class LoginScreen extends DeviceScreen {
         var client = Minecraft.getInstance();
         Path game = client.gameDirectory.toPath();
         var challenge = screen.challenge;
+        var source = screen instanceof LoginScreen form ? form.keyChoice : DeviceKeyStore.Source.ACTIVE;
+        var observed = screen instanceof LoginScreen form ? form.observed : null;
         try {
             KEY_WORKER.execute(() -> {
                 try {
-                    var key = new DeviceKeyStore(DeviceStorage.directory(game)).loadOrCreate(
-                            challenge.serverFingerprint(), challenge.accountId());
-                    byte[] encoded = key.getPublic().getEncoded();
-                    var signer = Signature.getInstance("Ed25519");
-                    signer.initSign(key.getPrivate());
-                    signer.update(challenge.signingBytes(encoded));
-                    byte[] proof = signer.sign();
-                    client.execute(() -> { if (screen.canSubmit()) ready.accept(encoded, proof); });
-                } catch (DeviceKeyStore.Locked locked) {
+                    var store = new DeviceKeyStore(DeviceStorage.directory(game));
+                    var proof = store.signLogin(challenge, source, observed);
+                    try {
+                        var session = new DeviceSession(store, challenge, proof, source, observed);
+                        client.execute(() -> {
+                            if (!screen.canSubmit()) {
+                                discardRegistration(proof.registration());
+                                return;
+                            }
+                            if (screen instanceof LoginScreen form) form.pendingRegistration = proof.registration();
+                            session.attach(screen.connection);
+                            ready.accept(proof.key(), proof.signature());
+                        });
+                    } catch (RuntimeException | LinkageError failure) {
+                        if (proof.registration() != null) proof.registration().release();
+                        throw failure;
+                    }
+                } catch (DeviceKeyStore.ChoiceRequired choice) {
+                    if (source == DeviceKeyStore.Source.ACTIVE)
+                        client.execute(() -> chooseKey(screen, choice, unavailable));
+                    else client.execute(() -> { if (screen.canSubmit()) screen.fail("securelogin.key_locked"); });
+                } catch (DeviceKeyStore.Changed | DeviceKeyStore.Busy conflict) {
                     client.execute(() -> {
                         if (!screen.canSubmit()) return;
                         if (screen instanceof LoginScreen form) form.clearSecrets();
-                        screen.fail("securelogin.key_locked");
+                        screen.fail(conflict instanceof DeviceKeyStore.Busy
+                                ? "securelogin.key_busy" : "securelogin.key_changed");
                     });
                 } catch (Exception | LinkageError e) {
                     client.execute(() -> { if (screen.canSubmit()) unavailable.run(); });
@@ -250,6 +278,19 @@ public final class LoginScreen extends DeviceScreen {
             });
         } catch (RejectedExecutionException busy) {
             unavailable.run();
+        }
+    }
+
+    private static void chooseKey(DeviceScreen screen, DeviceKeyStore.ChoiceRequired observed, Runnable requestPassword) {
+        if (!screen.canSubmit()) return;
+        if (screen instanceof DeviceCheckScreen probe) {
+            probe.choice = observed;
+            requestPassword.run();
+        } else if (screen instanceof LoginScreen form
+                && screen.connection.getPacketListener() instanceof ClientHandshakePacketListenerImpl listener) {
+            form.clearSecrets();
+            var fresh = new LoginScreen(screen.parent, screen.connection, listener, screen.challenge);
+            screen.show(new DeviceRecoveryScreen(fresh, observed));
         }
     }
 
@@ -261,17 +302,45 @@ public final class LoginScreen extends DeviceScreen {
         publicKey = null;
     }
 
-    @Override public void removed() { clearSecrets(); }
+    private DeviceKeyStore.Registration takeRegistration() {
+        var pending = pendingRegistration;
+        pendingRegistration = null;
+        return pending;
+    }
+
+    static void discardRegistration(DeviceKeyStore.Registration pending) {
+        if (pending == null) return;
+        try {
+            KEY_WORKER.execute(pending::discard);
+        } catch (RejectedExecutionException busy) {
+            pending.release();
+            System.getLogger("SecureLogin").log(System.Logger.Level.WARNING,
+                    "Device worker busy. Temporary registration file retained.");
+        }
+    }
+
+    @Override public void removed() {
+        clearSecrets();
+        discardRegistration(takeRegistration());
+    }
 
     @Override public void onClose() {
         clearSecrets();
+        discardRegistration(takeRegistration());
         super.onClose();
     }
 
     @Override public boolean keyPressed(int key, int scanCode, int modifiers) {
-        if (key == 257 || key == 335) {
-            submit();
-            return true;
+        if (PasswordFormEnter.isEnter(key)) {
+            if (submitted) return true;
+            if (!registration) {
+                submit();
+                return true;
+            }
+            boolean handled = invite == null
+                    ? SecretEditBox.handleEnter(this, this::submit, password, confirmation)
+                    : SecretEditBox.handleEnter(this, this::submit, password, confirmation, invite);
+            if (handled) return true;
         }
         return super.keyPressed(key, scanCode, modifiers);
     }
@@ -283,6 +352,12 @@ public final class LoginScreen extends DeviceScreen {
         if (invite != null) invite.tick();
     }
 
+    private Component visibleError() {
+        if (submitted) return null;
+        if (errorKey != null) return Component.translatable(errorKey);
+        return SecretEditBox.confirmationWarning(password, confirmation);
+    }
+
     @Override protected void renderContent(GuiGraphics g, int mx, int my) {
         int face = rows() == 3 ? 18 : 24;
         int cardHeight = face + 10;
@@ -292,13 +367,13 @@ public final class LoginScreen extends DeviceScreen {
                 && font.width(destination) > inner - face - 40) {
             setTooltipForNextRenderPass(Component.literal(destination));
         }
-        String hint = submitted ? "securelogin.wait" : errorKey;
-        if (hint == null) hint = switch (challenge.mode()) {
+        Component error = visibleError();
+        String hint = submitted ? "securelogin.wait" : switch (challenge.mode()) {
             case REGISTER, INVITE -> "securelogin.password_length";
             case MIGRATE -> "securelogin.device_check_pending";
             case LOGIN -> "securelogin.login_next_step";
         };
         int y = submit.getY() - (rows() == 3 ? 23 : 27);
-        paragraph(g, Component.translatable(hint), y, errorKey == null ? MUTED : ROSE);
+        paragraph(g, error == null ? Component.translatable(hint) : error, y, error == null ? MUTED : ROSE);
     }
 }
